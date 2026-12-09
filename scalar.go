@@ -73,10 +73,12 @@ var (
 	errorType         = reflect.TypeFor[error]()
 	formatterType     = reflect.TypeFor[fmt.Formatter]()
 	plainScalarTypes  sync.Map // reflect.Type -> bool
+	decimalType       = reflect.TypeFor[Decimal]()
+	lexicalValueType  = reflect.TypeFor[LexicalValue]()
 )
 
 // plainScalarType reports whether encodeScalar formats values of t by kind
-// alone: a string, bool or integer type whose values have no MarshalText,
+// alone: a string, bool, float or integer type whose values have no MarshalText,
 // String, Error or Format method for encodeScalar or fmt to call.
 func plainScalarType(t reflect.Type) bool {
 	if plain, ok := plainScalarTypes.Load(t); ok {
@@ -84,7 +86,7 @@ func plainScalarType(t reflect.Type) bool {
 	}
 	plain := false
 	switch t.Kind() {
-	case reflect.String, reflect.Bool,
+	case reflect.String, reflect.Bool, reflect.Float32, reflect.Float64,
 		reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
 		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
 		plain = !t.Implements(textMarshalerType) && !t.Implements(stringerType) &&
@@ -97,7 +99,17 @@ func plainScalarType(t reflect.Type) bool {
 // encodeScalarValue is encodeScalar(v.Interface(), typ) without boxing v or
 // going through fmt when its type is plain; the result is the same.
 func encodeScalarValue(v reflect.Value, typ string) (string, error) {
-	if typ != "BLOB" && plainScalarType(v.Type()) {
+	if typ == "BLOB" {
+		return encodeScalar(v.Interface(), typ)
+	}
+	if t := v.Type(); t == decimalType || t == lexicalValueType {
+		// MarshalText and String both give the text itself.
+		if s := v.String(); strings.IndexByte(s, 0) < 0 {
+			return s, nil
+		}
+		return encodeScalar(v.Interface(), typ)
+	}
+	if plainScalarType(v.Type()) {
 		switch v.Kind() {
 		case reflect.String:
 			if s := v.String(); strings.IndexByte(s, 0) < 0 {
@@ -105,6 +117,10 @@ func encodeScalarValue(v reflect.Value, typ string) (string, error) {
 			}
 		case reflect.Bool:
 			return strconv.FormatBool(v.Bool()), nil
+		case reflect.Float32:
+			return strconv.FormatFloat(v.Float(), 'g', -1, 32), nil // fmt's %v
+		case reflect.Float64:
+			return strconv.FormatFloat(v.Float(), 'g', -1, 64), nil
 		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
 			return strconv.FormatInt(v.Int(), 10), nil
 		default:
@@ -114,16 +130,23 @@ func encodeScalarValue(v reflect.Value, typ string) (string, error) {
 	return encodeScalar(v.Interface(), typ)
 }
 
-// scalarLenAtMost reports whether the lexical of v, a plain bool or integer,
-// is at most n bytes without formatting it.
+// scalarLenAtMost reports whether the lexical of v, a plain bool, integer or
+// float, is at most n bytes without formatting it.
 func scalarLenAtMost(v reflect.Value, n int64) bool {
-	if n < 20 || !plainScalarType(v.Type()) {
+	if !plainScalarType(v.Type()) {
 		return false
 	}
 	switch v.Kind() {
 	case reflect.String:
 		return false
+	case reflect.Float32, reflect.Float64:
+		return n >= maxFloatLexical
 	default:
-		return true // "false" or at most 20 digits and a sign
+		return n >= maxIntegerLexical
 	}
 }
+
+const (
+	maxIntegerLexical = 20 // "false", or a sign and at most 19 digits, or 20 digits
+	maxFloatLexical   = 24 // shortest %g: sign, 17 digits, point, e-308
+)

@@ -237,13 +237,36 @@ func validateFieldType(t reflect.Type, typ, fieldName string) error {
 }
 
 func isOptionalType(t reflect.Type) bool {
+	return optionalLayoutOf(t).ok
+}
+
+// optionalLayout is where an Optional-shaped struct keeps its fields: a
+// struct of three fields with bool Present and Null and a Value.
+type optionalLayout struct {
+	ok                   bool
+	present, null, value []int
+}
+
+var optionalLayouts sync.Map // reflect.Type -> optionalLayout
+
+// optionalLayoutOf looks the fields up by name once per type; encoding asks
+// for every cell.
+func optionalLayoutOf(t reflect.Type) optionalLayout {
 	if t.Kind() != reflect.Struct || t.NumField() != 3 {
-		return false
+		return optionalLayout{}
 	}
+	if l, ok := optionalLayouts.Load(t); ok {
+		return l.(optionalLayout)
+	}
+	var l optionalLayout
 	p, pok := t.FieldByName("Present")
 	n, nok := t.FieldByName("Null")
-	_, vok := t.FieldByName("Value")
-	return pok && nok && vok && p.Type.Kind() == reflect.Bool && n.Type.Kind() == reflect.Bool
+	v, vok := t.FieldByName("Value")
+	if pok && nok && vok && p.Type.Kind() == reflect.Bool && n.Type.Kind() == reflect.Bool {
+		l = optionalLayout{ok: true, present: p.Index, null: n.Index, value: v.Index}
+	}
+	optionalLayouts.Store(t, l)
+	return l
 }
 func newField(sf reflect.StructField, idx []int, kv map[string]string, id string) field {
 	value, hasValue := kv["value"]

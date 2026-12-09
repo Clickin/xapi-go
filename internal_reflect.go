@@ -26,12 +26,12 @@ func optionalValueState(v reflect.Value) (value reflect.Value, missing, null boo
 			v = v.Elem()
 			continue
 		}
-		if isOptionalType(v.Type()) {
-			if !v.FieldByName("Present").Bool() {
+		if l := optionalLayoutOf(v.Type()); l.ok {
+			if !v.FieldByIndex(l.present).Bool() {
 				return reflect.Value{}, true, false
 			}
-			null = v.FieldByName("Null").Bool()
-			v = v.FieldByName("Value")
+			null = v.FieldByIndex(l.null).Bool()
+			v = v.FieldByIndex(l.value)
 			continue
 		}
 		return v, false, null

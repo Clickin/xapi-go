@@ -4,7 +4,9 @@ import (
 	"bufio"
 	"bytes"
 	"fmt"
+	"math"
 	"reflect"
+	"strconv"
 	"testing"
 
 	driver "github.com/Clickin/xapi-go/internal/conformance/codec"
@@ -69,6 +71,8 @@ func TestEncodeScalarValueMatchesEncodeScalar(t *testing.T) {
 		"", "x", "a\x00b", namedString("n"), Decimal("1.50"), LexicalValue("lex"), stringerInt(3),
 		true, false, int(-1), int8(-128), int16(7), int32(1 << 30), int64(-1 << 63),
 		uint(1), uint8(255), uint16(9), uint32(1 << 31), uint64(1<<64 - 1), 1.5, float32(0.1),
+		math.Inf(1), math.Inf(-1), math.NaN(), math.Copysign(0, -1), 1e21, 1e20, 1e-5, -math.MaxFloat64,
+		math.SmallestNonzeroFloat64, float32(math.MaxFloat32), Decimal("a\x00"),
 		[]byte("b"),
 	}
 	for _, v := range values {
@@ -79,12 +83,17 @@ func TestEncodeScalarValueMatchesEncodeScalar(t *testing.T) {
 }
 
 func FuzzEncodeScalarValueMatchesEncodeScalar(f *testing.F) {
-	f.Add("x", int64(1), uint64(2), true)
-	f.Fuzz(func(t *testing.T, s string, i int64, u uint64, b bool) {
+	f.Add("x", int64(1), uint64(2), true, math.Float64bits(0.125))
+	f.Fuzz(func(t *testing.T, s string, i int64, u uint64, b bool, fbits uint64) {
+		x := math.Float64frombits(fbits)
 		for _, typ := range scalarTypes {
-			for _, v := range []any{s, namedString(s), i, int32(i), u, uint8(u), b} {
+			for _, v := range []any{s, namedString(s), Decimal(s), LexicalValue(s), i, int32(i), u, uint8(u), b, x, float32(x)} {
 				checkScalarValue(t, v, typ)
 			}
+		}
+		// The limit pass skips formatting floats on this bound.
+		if n := len(strconv.FormatFloat(x, 'g', -1, 64)); n > maxFloatLexical {
+			t.Fatalf("%v formats to %d bytes, over maxFloatLexical", x, n)
 		}
 	})
 }

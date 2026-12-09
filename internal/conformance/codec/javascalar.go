@@ -266,31 +266,62 @@ func javaFloatString(x float64, bits int) string {
 		}
 		return "0.0"
 	}
-	sign := ""
+	var buf [48]byte
+	out := buf[:0]
 	if x < 0 {
-		sign, x = "-", -x
+		out = append(out, '-')
+		x = -x
 	}
 	// Shortest digits and decimal exponent: d.ddd x 10^exp.
-	sci := strconv.FormatFloat(x, 'e', -1, bits)
-	mantissa, expText, _ := strings.Cut(sci, "e")
-	exp, _ := strconv.Atoi(expText)
-	digits := strings.Replace(mantissa, ".", "", 1)
+	var sciBuf, digitBuf [32]byte
+	sci := strconv.AppendFloat(sciBuf[:0], x, 'e', -1, bits)
+	e := 0
+	for sci[e] != 'e' {
+		e++
+	}
+	exp := 0
+	for _, c := range sci[e+2:] {
+		exp = exp*10 + int(c-'0')
+	}
+	if sci[e+1] == '-' {
+		exp = -exp
+	}
+	digits := digitBuf[:0]
+	for _, c := range sci[:e] {
+		if c != '.' {
+			digits = append(digits, c)
+		}
+	}
 	if x >= 1e-3 && x < 1e7 {
 		if exp >= 0 {
 			if len(digits) <= exp+1 {
-				return sign + digits + strings.Repeat("0", exp+1-len(digits)) + ".0"
+				out = append(out, digits...)
+				for range exp + 1 - len(digits) {
+					out = append(out, '0')
+				}
+				out = append(out, ".0"...)
+				return string(out)
 			}
-			return sign + digits[:exp+1] + "." + digits[exp+1:]
+			out = append(out, digits[:exp+1]...)
+			out = append(out, '.')
+			out = append(out, digits[exp+1:]...)
+			return string(out)
 		}
-		return sign + "0." + strings.Repeat("0", -exp-1) + digits
+		out = append(out, "0."...)
+		for range -exp - 1 {
+			out = append(out, '0')
+		}
+		out = append(out, digits...)
+		return string(out)
 	}
-	out := sign + digits[:1] + "."
+	out = append(out, digits[0], '.')
 	if len(digits) > 1 {
-		out += digits[1:]
+		out = append(out, digits[1:]...)
 	} else {
-		out += "0"
+		out = append(out, '0')
 	}
-	return out + "E" + strconv.Itoa(exp)
+	out = append(out, 'E')
+	return string(strconv.AppendInt(out, int64(exp), 10))
 }
 
 // javaDate is StringTypeConverter.toDate/toTime/toDateTime: the length picks
@@ -336,6 +367,47 @@ func javaDate(value, dataType string) (time.Time, bool) {
 	return t, true
 }
 
+// canonicalDate reports a lexical that javaDateLexical writes back unchanged:
+// digits in the type's full layout (yyyyMMdd for DATE, HHmmssSSS for TIME,
+// yyyyMMddHHmmssSSS otherwise) whose fields need no calendar normalization.
+func canonicalDate(value, dataType string) bool {
+	want := 17
+	switch strings.ToUpper(dataType) {
+	case "DATE":
+		want = 8
+	case "TIME":
+		want = 9
+	}
+	if len(value) != want {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		if value[i] < '0' || value[i] > '9' {
+			return false
+		}
+	}
+	field := func(offset, length int) int {
+		n := 0
+		for _, c := range value[offset : offset+length] {
+			n = n*10 + int(c-'0')
+		}
+		return n
+	}
+	year, month, day, hour, minute, second := 1970, 1, 1, 0, 0, 0
+	switch want {
+	case 8:
+		year, month, day = field(0, 4), field(4, 2), field(6, 2)
+	case 9:
+		hour, minute, second = field(0, 2), field(2, 2), field(4, 2)
+	default:
+		year, month, day = field(0, 4), field(4, 2), field(6, 2)
+		hour, minute, second = field(8, 2), field(10, 2), field(12, 2)
+	}
+	t := time.Date(year, time.Month(month), day, hour, minute, second, 0, time.UTC)
+	return t.Year() == year && int(t.Month()) == month && t.Day() == day &&
+		t.Hour() == hour && t.Minute() == minute && t.Second() == second
+}
+
 // formatJavaDate formats like DatetimeFormat for the type: the year is
 // padded to four digits and never cut.
 func formatJavaDate(t time.Time, dataType string) string {
@@ -352,6 +424,9 @@ func formatJavaDate(t time.Time, dataType string) string {
 }
 
 func javaDateLexical(value, dataType string) (string, bool) {
+	if canonicalDate(value, dataType) {
+		return value, true
+	}
 	t, ok := javaDate(value, dataType)
 	if !ok {
 		return "", false
