@@ -57,6 +57,11 @@ XML legacy 변형은 `WithXMLParameterValueAttribute()`와
 ConstColumn의 고정 wire 값은 `xapi:"const=market,type=STRING,value=KSE"`처럼
 tag에 lexical value를 지정할 수 있습니다.
 
+라이브러리는 순수 Go이며 cgo를 켜도 C 라이브러리를 요구하지 않습니다. conformance
+어댑터(`cmd/xapi-conformance`)만 cgo 빌드에서 시스템 zlib(`zlib.h`, `-lz`)을 링크해
+Java driver와 같은 PlatformZlib 압축 byte를 만듭니다. cgo 없이 빌드하면
+`compress/zlib`을 쓰며, 압축 결과는 같은 내용으로 풀리지만 byte가 다를 수 있습니다.
+
 vendor-specific protocol 변형과 release readiness 상태는 compatibility 문서와 audit에 명시적으로 기록되어 있습니다.
 
 현재 release readiness와 미충족 기준은 [docs/release-audit.md](docs/release-audit.md)에 evidence와 함께 기록되어 있습니다.

@@ -1,6 +1,6 @@
 //go:build cgo
 
-package codec
+package main
 
 /*
 #cgo LDFLAGS: -lz
@@ -11,9 +11,14 @@ import "C"
 
 import (
 	"fmt"
+
+	conformancecodec "github.com/Clickin/xapi-go/internal/conformance/codec"
 )
 
-func DeflateZlib(b []byte) ([]byte, error) {
+// deflateZlib compresses with the system zlib, as the Java drivers do through
+// java.util.zip, so zlib vectors can be compared byte for byte. Only this
+// adapter links zlib: the library itself is pure Go.
+func deflateZlib(b []byte) ([]byte, error) {
 	input := C.CBytes(b)
 	defer C.free(input)
 
@@ -37,5 +42,5 @@ func DeflateZlib(b []byte) ([]byte, error) {
 	}
 
 	compressed := C.GoBytes(output, C.int(outputLen))
-	return append([]byte(zlibSignature), compressed...), nil
+	return append([]byte(conformancecodec.ZlibSignature), compressed...), nil
 }

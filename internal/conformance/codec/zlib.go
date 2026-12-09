@@ -7,9 +7,9 @@ import (
 	"io"
 )
 
-// zlibSignature is the two-byte proprietary prefix the PlatformZlib protocol
+// ZlibSignature is the two-byte proprietary prefix the PlatformZlib protocol
 // filter writes before a standard zlib stream: FF AD (decimal 65453).
-const zlibSignature = "\xff\xad"
+const ZlibSignature = "\xff\xad"
 
 // IsZlib reports whether b begins with the PlatformZlib signature (FF AD). XML,
 // JSON, and SSV documents never begin with these bytes, so the signature is an
@@ -50,21 +50,4 @@ func InflateZlibLimit(b []byte, limit int64) ([]byte, error) {
 		return nil, fmt.Errorf("decompressed payload exceeds limit")
 	}
 	return output, nil
-}
-
-// FF AD signature followed by a zlib stream at the fastest level, mirroring the
-// jars' PlatformZlibByteEncoder. The compressed bytes are deterministic for a
-// given implementation but are not guaranteed byte-identical across zlib
-// libraries, so wire-exact comparison of zlib output is reference-local.
-func deflateZlibStd(b []byte) ([]byte, error) {
-	var out bytes.Buffer
-	out.WriteString(zlibSignature)
-	writer := zlib.NewWriter(&out)
-	if _, err := writer.Write(b); err != nil {
-		return nil, err
-	}
-	if err := writer.Close(); err != nil {
-		return nil, err
-	}
-	return out.Bytes(), nil
 }

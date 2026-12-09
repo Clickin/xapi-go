@@ -144,7 +144,7 @@ func handle(req request) response {
 			return failure(class, "value", err.Error())
 		}
 		if zlibEnabled(req.Options) {
-			out, err = conformancecodec.DeflateZlib(out)
+			out, err = deflateZlib(out)
 			if err != nil {
 				return failure("invalid-value", "value", err.Error())
 			}
@@ -186,7 +186,7 @@ func handle(req request) response {
 			return failure("invalid-value", "value", err.Error())
 		}
 		if zlibEnabled(req.Options) {
-			out, err = conformancecodec.DeflateZlib(out)
+			out, err = deflateZlib(out)
 			if err != nil {
 				return failure("invalid-value", "value", err.Error())
 			}
