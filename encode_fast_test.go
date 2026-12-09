@@ -3,6 +3,7 @@ package xapi
 import (
 	"bufio"
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"math"
 	"reflect"
@@ -96,4 +97,39 @@ func FuzzEncodeScalarValueMatchesEncodeScalar(f *testing.F) {
 			t.Fatalf("%v formats to %d bytes, over maxFloatLexical", x, n)
 		}
 	})
+}
+
+// writeJSONString must write what json.Marshal writes.
+func checkJSONString(t *testing.T, s string) {
+	t.Helper()
+	var buf bytes.Buffer
+	bw := bufio.NewWriter(&buf)
+	_ = writeJSONString(&trackedWriter{w: bw}, s)
+	_ = bw.Flush()
+	want, _ := json.Marshal(s)
+	if buf.String() != string(want) {
+		t.Fatalf("%q: wrote %s, want %s", s, buf.String(), want)
+	}
+	if got, want := jsonValidScalar(s), json.Valid([]byte(s)); got != want {
+		t.Fatalf("%q: jsonValidScalar %v, json.Valid %v", s, got, want)
+	}
+}
+
+var jsonStringSeeds = []string{
+	"", "plain", "검사 결과", `q"uote`, `back\slash`, "<tag>&amp;", "\b\f\n\r\t", "\x00\x1f", "\x7f", "\xff",
+	"a\xe2\x80", "  ", "‧", "😀", "0", "-0", "01", "1.", "1.5e+10", "-1E-3", " 1", "1 ",
+	"true", "null", "NaN", "+1", ".5", "1e", "9223372036854775808",
+}
+
+func TestJSONStringMatchesMarshal(t *testing.T) {
+	for _, s := range jsonStringSeeds {
+		checkJSONString(t, s)
+	}
+}
+
+func FuzzJSONStringMatchesMarshal(f *testing.F) {
+	for _, s := range jsonStringSeeds {
+		f.Add(s)
+	}
+	f.Fuzz(checkJSONString)
 }

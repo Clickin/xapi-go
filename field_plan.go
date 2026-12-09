@@ -1,6 +1,7 @@
 package xapi
 
 import (
+	"encoding/json"
 	"reflect"
 	"strconv"
 	"strings"
@@ -23,6 +24,7 @@ type valuePlan struct {
 	normType     string // the type as the conformance codec normalizes it
 	xmlName      [2]string
 	xmlNameOK    [2]bool // xmlName[0] for XPLATFORM, [1] for Nexacro
+	jsonKey      string  // the id quoted as json.Marshal quotes it, and a colon
 }
 
 // unwrapStep is one level between a field and its scalar: a pointer to
@@ -77,6 +79,8 @@ func compileValuePlan(t reflect.Type, typ, name string) valuePlan {
 		break
 	}
 	p.enc = scalarEncodingOf(cur, typ)
+	key, _ := json.Marshal(name)
+	p.jsonKey = string(key) + ":"
 	for i, xp := range []bool{true, false} {
 		if escaped, err := driver.EscapeXML(name, xp); err == nil {
 			p.xmlName[i], p.xmlNameOK[i] = escaped, true
