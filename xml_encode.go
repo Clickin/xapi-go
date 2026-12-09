@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	driver "github.com/Clickin/xapi-go/internal/conformance/codec"
 )
@@ -96,16 +97,74 @@ func (x *driverXMLWriter) raw(s string) {
 	}
 }
 
+// text writes s escaped as driver.EscapeXML escapes it. Text that is valid
+// UTF-8 and has no character the profile rejects is escaped straight into the
+// output, a run of plain bytes at a time; anything else goes through
+// driver.EscapeXML, which also reports the errors.
 func (x *driverXMLWriter) text(s string) {
 	if x.err != nil {
 		return
 	}
-	escaped, err := driver.EscapeXML(s, x.xp)
-	if err != nil {
-		x.err = err
+	if !utf8.ValidString(s) || !x.xp && hasRejectedControl(s) {
+		escaped, err := driver.EscapeXML(s, x.xp)
+		if err != nil {
+			x.err = err
+			return
+		}
+		x.raw(escaped)
 		return
 	}
-	x.raw(escaped)
+	start := 0
+	for i := 0; i < len(s); i++ {
+		var ref string
+		switch c := s[i]; c {
+		case '&':
+			ref = "&amp;"
+		case '<':
+			ref = "&lt;"
+		case '>':
+			ref = "&gt;"
+		case '"':
+			ref = "&quot;"
+		case '\'':
+			ref = "&apos;"
+		case ' ':
+			if !x.xp {
+				continue
+			}
+			ref = "&#32;"
+		default:
+			// Nexacro writes tab, LF and CR as they are; XPLATFORM writes
+			// every control character as a reference.
+			if c >= 0x20 || !x.xp {
+				continue
+			}
+			ref = controlRefs[c]
+		}
+		x.raw(s[start:i])
+		x.raw(ref)
+		start = i + 1
+	}
+	x.raw(s[start:])
+}
+
+// controlRefs are the decimal references XPLATFORM writes for U+0000..U+001F.
+var controlRefs = func() (refs [0x20]string) {
+	for c := range refs {
+		refs[c] = "&#" + strconv.Itoa(c) + ";"
+	}
+	return
+}()
+
+// hasRejectedControl reports a control character that only XPLATFORM can
+// write: anything below U+0020 but tab, LF and CR.
+func hasRejectedControl(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; c < 0x20 && c != '\t' && c != '\n' && c != '\r' {
+			return true
+		}
+	}
+	return false
 }
 
 func (x *driverXMLWriter) fail(err error) {
@@ -150,7 +209,7 @@ func xmlFieldCell(val reflect.Value, typ string, optional bool) (xmlCell, error)
 			return xmlCell{}, &TypeError{Want: "[]byte or BlobSource", Got: typeName(val.Interface())}
 		}
 	}
-	lexical, err := encodeScalar(val.Interface(), typ)
+	lexical, err := encodeScalarValue(val, typ)
 	if err != nil {
 		return xmlCell{}, err
 	}
@@ -401,7 +460,8 @@ func (x *driverXMLWriter) cell(f field, cell xmlCell, indent string, saved bool)
 		}
 		cell = xmlCell{state: "value", lexical: "0"}
 	}
-	x.raw(indent + `<Col id="`)
+	x.raw(indent)
+	x.raw(`<Col id="`)
 	x.text(f.name)
 	x.raw(`">`)
 	if cell.blob.IsValid() {

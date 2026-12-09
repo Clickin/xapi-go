@@ -171,7 +171,7 @@ func wireCellFromValue(v reflect.Value, typ string, o options) (wireCell, error)
 		}
 		v = v.Elem()
 	}
-	ss, err := encodeScalar(v.Interface(), typ)
+	ss, err := encodeScalarValue(v, typ)
 	if err != nil {
 		return wireCell{}, err
 	}

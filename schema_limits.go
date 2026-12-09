@@ -48,7 +48,7 @@ func enforceValueLimits(root reflect.Value, s *schema, o options) error {
 		return fmt.Errorf("xapi: dataset limit exceeded")
 	}
 	for _, f := range s.params {
-		if err := enforceScalarLimit(root.FieldByIndex(f.index), f.typ, f.name, o); err != nil {
+		if err := enforceScalarLimit(root.FieldByIndex(f.index), f.typ, valuePath{field: f.name}, o); err != nil {
 			return err
 		}
 	}
@@ -74,11 +74,11 @@ func enforceValueLimits(root reflect.Value, s *schema, o options) error {
 				}
 			}
 			for _, f := range d.fields {
-				if err := enforceScalarLimit(current.FieldByIndex(f.index), f.typ, fmt.Sprintf("%s[%d].%s", d.name, i, f.name), o); err != nil {
+				if err := enforceScalarLimit(current.FieldByIndex(f.index), f.typ, valuePath{d.name, i, f.name, false}, o); err != nil {
 					return err
 				}
 				if original.IsValid() && !original.IsNil() {
-					if err := enforceScalarLimit(original.Elem().FieldByIndex(f.index), f.typ, fmt.Sprintf("%s[%d].OrgRow.%s", d.name, i, f.name), o); err != nil {
+					if err := enforceScalarLimit(original.Elem().FieldByIndex(f.index), f.typ, valuePath{d.name, i, f.name, true}, o); err != nil {
 						return err
 					}
 				}
@@ -88,26 +88,49 @@ func enforceValueLimits(root reflect.Value, s *schema, o options) error {
 	return nil
 }
 
-func enforceScalarLimit(v reflect.Value, typ, path string, o options) error {
+// valuePath names a checked value in a limit error. It is formatted only
+// when a limit is exceeded, not for every value checked.
+type valuePath struct {
+	dataset string
+	row     int
+	field   string
+	org     bool
+}
+
+func (p valuePath) String() string {
+	switch {
+	case p.dataset == "":
+		return p.field
+	case p.org:
+		return fmt.Sprintf("%s[%d].OrgRow.%s", p.dataset, p.row, p.field)
+	default:
+		return fmt.Sprintf("%s[%d].%s", p.dataset, p.row, p.field)
+	}
+}
+
+func enforceScalarLimit(v reflect.Value, typ string, path valuePath, o options) error {
 	value, missing, null := optionalValueState(v)
 	if missing || null || !value.IsValid() {
 		return nil
 	}
 	if typ == "BLOB" {
 		if value.Kind() == reflect.Slice && limitBytesExceeded(int64(value.Len()), o.limits.MaxBlobBytes, o.exactLimits) {
-			return fmt.Errorf("xapi: blob limit exceeded for %s", path)
+			return fmt.Errorf("xapi: blob limit exceeded for %s", path.String())
 		}
 		return nil
 	}
 	if o.limits.MaxScalarBytes <= 0 && !o.exactLimits {
 		return nil
 	}
-	lexical, err := encodeScalar(value.Interface(), typ)
+	if scalarLenAtMost(value, o.limits.MaxScalarBytes) {
+		return nil
+	}
+	lexical, err := encodeScalarValue(value, typ)
 	if err != nil {
 		return err
 	}
 	if limitBytesExceeded(int64(len(lexical)), o.limits.MaxScalarBytes, o.exactLimits) {
-		return fmt.Errorf("xapi: scalar limit exceeded for %s", path)
+		return fmt.Errorf("xapi: scalar limit exceeded for %s", path.String())
 	}
 	return nil
 }

@@ -4,7 +4,10 @@ import (
 	"encoding"
 	"encoding/base64"
 	"fmt"
+	"reflect"
+	"strconv"
 	"strings"
+	"sync"
 )
 
 type Decimal string
@@ -61,5 +64,66 @@ func encodeScalar(v any, typ string) (string, error) {
 			return "", fmt.Errorf("xapi: NUL is not allowed")
 		}
 		return s, nil
+	}
+}
+
+var (
+	textMarshalerType = reflect.TypeFor[encoding.TextMarshaler]()
+	stringerType      = reflect.TypeFor[fmt.Stringer]()
+	errorType         = reflect.TypeFor[error]()
+	formatterType     = reflect.TypeFor[fmt.Formatter]()
+	plainScalarTypes  sync.Map // reflect.Type -> bool
+)
+
+// plainScalarType reports whether encodeScalar formats values of t by kind
+// alone: a string, bool or integer type whose values have no MarshalText,
+// String, Error or Format method for encodeScalar or fmt to call.
+func plainScalarType(t reflect.Type) bool {
+	if plain, ok := plainScalarTypes.Load(t); ok {
+		return plain.(bool)
+	}
+	plain := false
+	switch t.Kind() {
+	case reflect.String, reflect.Bool,
+		reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		plain = !t.Implements(textMarshalerType) && !t.Implements(stringerType) &&
+			!t.Implements(errorType) && !t.Implements(formatterType)
+	}
+	plainScalarTypes.Store(t, plain)
+	return plain
+}
+
+// encodeScalarValue is encodeScalar(v.Interface(), typ) without boxing v or
+// going through fmt when its type is plain; the result is the same.
+func encodeScalarValue(v reflect.Value, typ string) (string, error) {
+	if typ != "BLOB" && plainScalarType(v.Type()) {
+		switch v.Kind() {
+		case reflect.String:
+			if s := v.String(); strings.IndexByte(s, 0) < 0 {
+				return s, nil
+			}
+		case reflect.Bool:
+			return strconv.FormatBool(v.Bool()), nil
+		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+			return strconv.FormatInt(v.Int(), 10), nil
+		default:
+			return strconv.FormatUint(v.Uint(), 10), nil
+		}
+	}
+	return encodeScalar(v.Interface(), typ)
+}
+
+// scalarLenAtMost reports whether the lexical of v, a plain bool or integer,
+// is at most n bytes without formatting it.
+func scalarLenAtMost(v reflect.Value, n int64) bool {
+	if n < 20 || !plainScalarType(v.Type()) {
+		return false
+	}
+	switch v.Kind() {
+	case reflect.String:
+		return false
+	default:
+		return true // "false" or at most 20 digits and a sign
 	}
 }

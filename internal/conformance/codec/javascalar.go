@@ -41,6 +41,17 @@ func javaInteger(value string, bits int) string {
 	if value == "" {
 		return "0"
 	}
+	if canonicalInteger(value) {
+		// Already the toString form of its value: no sign, separator or
+		// leading zero to drop. It stays as it is when it fits.
+		if _, err := strconv.ParseInt(value, 10, bits); err == nil {
+			return value
+		}
+	}
+	return convertJavaInteger(value, bits)
+}
+
+func convertJavaInteger(value string, bits int) string {
 	value = removeGroupingSeparator(javaTrimIfSpace(value))
 	if !strings.Contains(value, ".") {
 		if bits == 32 && (strings.HasPrefix(value, "0x") || strings.HasPrefix(value, "0X")) {
@@ -68,6 +79,12 @@ func javaInteger(value string, bits int) string {
 		return "0"
 	}
 	// BigDecimal.intValue/longValue: truncate toward zero, keep the low bits.
+	// Two cases are 0 without computing 10^scale, which for an exponent like
+	// 1e999999999 would not finish: a fraction below one, and a multiple of
+	// 10^k = 2^k*5^k with k >= bits, whose low bits are all zero.
+	if scale > 0 && scale >= len(new(big.Int).Abs(unscaled).Text(10)) || -scale >= bits {
+		return "0"
+	}
 	integer := new(big.Int).Set(unscaled)
 	if scale > 0 {
 		integer.Quo(integer, new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(scale)), nil))
@@ -80,6 +97,52 @@ func javaInteger(value string, bits int) string {
 		return strconv.FormatInt(int64(int32(uint32(low))), 10)
 	}
 	return strconv.FormatInt(int64(low), 10)
+}
+
+// canonicalInteger reports a value that is its own Java toString form: an
+// optional minus and digits without a leading zero, and not -0.
+func canonicalInteger(value string) bool {
+	digits := strings.TrimPrefix(value, "-")
+	if digits == "" || digits[0] == '0' && (len(digits) > 1 || len(digits) < len(value)) {
+		return false
+	}
+	for i := 0; i < len(digits); i++ {
+		if digits[i] < '0' || digits[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// canonicalPlainDecimal reports a value BigDecimal.toString writes back
+// unchanged: a canonical integer, or one with a fraction, small enough for
+// toString to avoid exponent notation and not a negative zero.
+func canonicalPlainDecimal(value string) bool {
+	integer, fraction, hasPoint := strings.Cut(value, ".")
+	if !canonicalInteger(integer) && integer != "-0" {
+		return false
+	}
+	if !hasPoint {
+		return integer != "-0"
+	}
+	if fraction == "" {
+		return false
+	}
+	nonzero := strings.TrimLeft(strings.TrimPrefix(integer, "-")+fraction, "0")
+	for i := 0; i < len(nonzero); i++ {
+		if nonzero[i] < '0' || nonzero[i] > '9' {
+			return false
+		}
+	}
+	if nonzero == "" {
+		// Zero keeps its scale but loses a minus sign.
+		nonzero = "0"
+		if integer == "-0" {
+			return false
+		}
+	}
+	// toString switches to exponent notation below an adjusted exponent of -6.
+	return len(nonzero)-len(fraction)-1 >= -6
 }
 
 // parseJavaBigDecimal parses the BigDecimal(String) grammar into an unscaled
@@ -110,6 +173,13 @@ func javaBigDecimal(value string) (string, bool) {
 	if value == "" {
 		return "", false
 	}
+	if canonicalPlainDecimal(value) {
+		return value, true
+	}
+	return convertJavaBigDecimal(value)
+}
+
+func convertJavaBigDecimal(value string) (string, bool) {
 	unscaled, scale, ok := parseJavaBigDecimal(removeGroupingSeparator(value))
 	if !ok {
 		return "", false

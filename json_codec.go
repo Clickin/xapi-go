@@ -298,7 +298,7 @@ func writeJSONScalar(w io.Writer, val reflect.Value, typ string, o options) erro
 		_, e = io.WriteString(w, "\"")
 		return e
 	}
-	ss, e := encodeScalar(val.Interface(), typ)
+	ss, e := encodeScalarValue(val, typ)
 	if e != nil {
 		return e
 	}
