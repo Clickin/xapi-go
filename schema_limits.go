@@ -47,12 +47,14 @@ func enforceValueLimits(root reflect.Value, s *schema, o options) error {
 	if limitCountExceeded(len(s.datasets), o.limits.MaxDatasets, o.exactLimits) {
 		return fmt.Errorf("xapi: dataset limit exceeded")
 	}
-	for _, f := range s.params {
-		if err := enforceScalarLimit(root.FieldByIndex(f.index), f.typ, valuePath{field: f.name}, o); err != nil {
+	for i := range s.params {
+		f := &s.params[i]
+		if err := enforceScalarLimit(root.FieldByIndex(f.index), f, valuePath{field: f.name}, o); err != nil {
 			return err
 		}
 	}
-	for _, d := range s.datasets {
+	for k := range s.datasets {
+		d := &s.datasets[k]
 		rows := root.FieldByIndex(d.index)
 		if limitCountExceeded(rows.Len(), o.limits.MaxRows, o.exactLimits) {
 			return fmt.Errorf("xapi: row limit exceeded for %s", d.name)
@@ -73,12 +75,13 @@ func enforceValueLimits(root reflect.Value, s *schema, o options) error {
 					return fmt.Errorf("xapi: XML/JSON depth limit exceeded")
 				}
 			}
-			for _, f := range d.fields {
-				if err := enforceScalarLimit(current.FieldByIndex(f.index), f.typ, valuePath{d.name, i, f.name, false}, o); err != nil {
+			for j := range d.fields {
+				f := &d.fields[j]
+				if err := enforceScalarLimit(current.FieldByIndex(f.index), f, valuePath{d.name, i, f.name, false}, o); err != nil {
 					return err
 				}
 				if original.IsValid() && !original.IsNil() {
-					if err := enforceScalarLimit(original.Elem().FieldByIndex(f.index), f.typ, valuePath{d.name, i, f.name, true}, o); err != nil {
+					if err := enforceScalarLimit(original.Elem().FieldByIndex(f.index), f, valuePath{d.name, i, f.name, true}, o); err != nil {
 						return err
 					}
 				}
@@ -108,8 +111,9 @@ func (p valuePath) String() string {
 	}
 }
 
-func enforceScalarLimit(v reflect.Value, typ string, path valuePath, o options) error {
-	value, missing, null := optionalValueState(v)
+func enforceScalarLimit(v reflect.Value, f *field, path valuePath, o options) error {
+	typ := f.typ
+	value, missing, null := f.plan.state(v)
 	if missing || null || !value.IsValid() {
 		return nil
 	}
@@ -122,10 +126,20 @@ func enforceScalarLimit(v reflect.Value, typ string, path valuePath, o options) 
 	if o.limits.MaxScalarBytes <= 0 && !o.exactLimits {
 		return nil
 	}
-	if scalarLenAtMost(value, o.limits.MaxScalarBytes) {
+	if f.plan.compiled {
+		if f.plan.lenAtMost(value, o.limits.MaxScalarBytes) {
+			return nil
+		}
+	} else if scalarLenAtMost(value, o.limits.MaxScalarBytes) {
 		return nil
 	}
-	lexical, err := encodeScalarValue(value, typ)
+	var lexical string
+	var err error
+	if f.plan.compiled {
+		lexical, err = f.plan.encode(value, typ)
+	} else {
+		lexical, err = encodeScalarValue(value, typ)
+	}
 	if err != nil {
 		return err
 	}

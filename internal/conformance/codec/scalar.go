@@ -60,10 +60,16 @@ func normalizeSourceCells(cells map[string]protocol.Cell, types map[string]strin
 }
 
 func normalizeSourceCell(dataType string, cell protocol.Cell) protocol.Cell {
+	return normalizeUpperSourceCell(strings.ToUpper(defaultType(dataType)), cell)
+}
+
+// normalizeUpperSourceCell is normalizeSourceCell for a type already in the
+// form defaultType and strings.ToUpper give.
+func normalizeUpperSourceCell(dataType string, cell protocol.Cell) protocol.Cell {
 	if cell.State != "value" {
 		return cell
 	}
-	switch strings.ToUpper(defaultType(dataType)) {
+	switch dataType {
 	case "BOOLEAN":
 		if sourceBoolean(cell.Lexical) {
 			cell.Lexical = "1"
@@ -85,7 +91,7 @@ func normalizeSourceCell(dataType string, cell protocol.Cell) protocol.Cell {
 		}
 		cell.Lexical = decimal
 	case "DATE", "TIME", "DATETIME":
-		date, ok := javaDateLexical(cell.Lexical, strings.ToUpper(defaultType(dataType)))
+		date, ok := javaDateLexical(cell.Lexical, dataType)
 		if !ok {
 			return protocol.Cell{State: "null"}
 		}

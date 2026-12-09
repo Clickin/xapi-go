@@ -48,22 +48,27 @@ func encodeXML(w io.Writer, src any, o options, p Profile) error {
 		x.raw(" " + o.xmlVersionAttr + `="4000"`)
 	}
 	x.raw(">\n")
-	params := make([]field, 0, len(s.params))
-	for _, f := range s.params {
-		if val := v.FieldByIndex(f.index); !((f.optional || optionalField(val)) && missingValue(val)) {
-			params = append(params, f)
+	present := func(f *field) bool { return !f.plan.absent(v.FieldByIndex(f.index), f.optional) }
+	anyParam := false
+	for i := range s.params {
+		if present(&s.params[i]) {
+			anyParam = true
+			break
 		}
 	}
-	if len(params) == 0 {
+	if !anyParam {
 		x.raw("\t<Parameters/>\n")
 	} else {
 		x.raw("\t<Parameters>\n")
-		for _, f := range params {
-			x.parameter(f, v.FieldByIndex(f.index))
+		for i := range s.params {
+			if f := &s.params[i]; present(f) {
+				x.parameter(f, v.FieldByIndex(f.index))
+			}
 		}
 		x.raw("\t</Parameters>\n")
 	}
-	for _, d := range s.datasets {
+	for i := range s.datasets {
+		d := &s.datasets[i]
 		x.dataset(d, v.FieldByIndex(d.index), p == NexacroXML4000)
 	}
 	x.raw("</Root>\n")
@@ -148,6 +153,19 @@ func (x *driverXMLWriter) text(s string) {
 	x.raw(s[start:])
 }
 
+// name writes a field's id, escaped once at schema compilation when it could be.
+func (x *driverXMLWriter) name(f *field) {
+	i := 1
+	if x.xp {
+		i = 0
+	}
+	if f.plan.xmlNameOK[i] {
+		x.raw(f.plan.xmlName[i])
+		return
+	}
+	x.text(f.name)
+}
+
 // controlRefs are the decimal references XPLATFORM writes for U+0000..U+001F.
 var controlRefs = func() (refs [0x20]string) {
 	for c := range refs {
@@ -182,14 +200,16 @@ type xmlCell struct {
 
 func (c xmlCell) absent() bool { return c.state == "missing" || c.state == "null" }
 
-func xmlFieldCell(val reflect.Value, typ string, optional bool) (xmlCell, error) {
-	if (optional || optionalField(val)) && missingValue(val) {
+func xmlFieldCell(val reflect.Value, f *field) (xmlCell, error) {
+	typ := f.typ
+	if f.plan.absent(val, f.optional) {
 		return xmlCell{state: "missing"}, nil
 	}
-	if unwrapped, missing, null := optionalValueState(val); null {
+	reached := false // val is the scalar the plan describes
+	if unwrapped, missing, null := f.plan.state(val); null {
 		return xmlCell{state: "null"}, nil
 	} else if !missing && unwrapped.IsValid() {
-		val = unwrapped
+		val, reached = unwrapped, f.plan.compiled
 	} else if val.Kind() == reflect.Pointer {
 		val = reflect.Zero(val.Type().Elem())
 	}
@@ -209,14 +229,25 @@ func xmlFieldCell(val reflect.Value, typ string, optional bool) (xmlCell, error)
 			return xmlCell{}, &TypeError{Want: "[]byte or BlobSource", Got: typeName(val.Interface())}
 		}
 	}
-	lexical, err := encodeScalarValue(val, typ)
+	var lexical string
+	var err error
+	if reached {
+		lexical, err = f.plan.encode(val, typ)
+	} else {
+		lexical, err = encodeScalarValue(val, typ)
+	}
 	if err != nil {
 		return xmlCell{}, err
 	}
 	if lexical == "" {
 		return xmlCell{state: "empty"}, nil
 	}
-	state, lexical := driver.NormalizeScalar(typ, "value", lexical)
+	var state string
+	if f.plan.compiled {
+		state, lexical = driver.NormalizeUpperScalar(f.plan.normType, "value", lexical)
+	} else {
+		state, lexical = driver.NormalizeScalar(typ, "value", lexical)
+	}
 	return xmlCell{state: state, lexical: lexical}, nil
 }
 
@@ -247,8 +278,8 @@ func (x *driverXMLWriter) blob(c xmlCell) {
 	}
 }
 
-func (x *driverXMLWriter) parameter(f field, val reflect.Value) {
-	cell, err := xmlFieldCell(val, f.typ, f.optional)
+func (x *driverXMLWriter) parameter(f *field, val reflect.Value) {
+	cell, err := xmlFieldCell(val, f)
 	if err != nil {
 		x.fail(err)
 		return
@@ -284,25 +315,18 @@ func (x *driverXMLWriter) parameter(f field, val reflect.Value) {
 	x.raw("</Parameter>\n")
 }
 
-func xmlColumnSize(f field) string {
+func xmlColumnSize(f *field) string {
 	if f.size > 0 {
 		return strconv.Itoa(f.size)
 	}
 	return driver.DefaultWireSize(f.typ)
 }
 
-func (x *driverXMLWriter) dataset(d dataset, rows reflect.Value, constantsFirst bool) {
+func (x *driverXMLWriter) dataset(d *dataset, rows reflect.Value, constantsFirst bool) {
 	x.raw("\t<Dataset id=\"")
 	x.text(d.name)
 	x.raw("\">\n\t\t<ColumnInfo>\n")
-	var columns, constants []field
-	for _, f := range d.fields {
-		if f.constant {
-			constants = append(constants, f)
-		} else {
-			columns = append(columns, f)
-		}
-	}
+	columns, constants := d.columns, d.constants
 	if constantsFirst {
 		x.constants(d, constants)
 		x.columns(columns)
@@ -326,7 +350,8 @@ func (x *driverXMLWriter) dataset(d dataset, rows reflect.Value, constantsFirst 
 }
 
 func (x *driverXMLWriter) columns(columns []field) {
-	for _, f := range columns {
+	for i := range columns {
+		f := &columns[i]
 		x.raw("\t\t\t<Column id=\"")
 		x.text(f.name)
 		x.raw(`" type="`)
@@ -341,12 +366,13 @@ func (x *driverXMLWriter) columns(columns []field) {
 	}
 }
 
-func (x *driverXMLWriter) constants(d dataset, constants []field) {
-	for _, f := range constants {
+func (x *driverXMLWriter) constants(d *dataset, constants []field) {
+	for i := range constants {
+		f := &constants[i]
 		cell := xmlCell{state: "value", lexical: f.constValue}
 		if !f.hasConstValue {
 			var err error
-			cell, err = xmlFieldCell(reflect.New(d.elem).Elem().FieldByIndex(f.index), f.typ, f.optional)
+			cell, err = xmlFieldCell(reflect.New(d.elem).Elem().FieldByIndex(f.index), f)
 			if err != nil {
 				x.fail(err)
 				return
@@ -387,7 +413,7 @@ func (x *driverXMLWriter) constants(d dataset, constants []field) {
 
 // xmlRowParts returns a row's type, its current values and its original row
 // (invalid when there is none).
-func xmlRowParts(d dataset, rv reflect.Value) (RowType, reflect.Value, reflect.Value) {
+func xmlRowParts(d *dataset, rv reflect.Value) (RowType, reflect.Value, reflect.Value) {
 	if rv.Kind() == reflect.Pointer {
 		rv = rv.Elem()
 	}
@@ -412,22 +438,23 @@ func xmlRowParts(d dataset, rv reflect.Value) (RowType, reflect.Value, reflect.V
 	return rowType, rv, original
 }
 
-func (x *driverXMLWriter) row(d dataset, columns []field, rv reflect.Value) {
+func (x *driverXMLWriter) row(d *dataset, columns []field, rv reflect.Value) {
 	rowType, current, original := xmlRowParts(d, rv)
 	x.raw("\t\t\t<Row")
 	if rowType != RowNormal {
 		x.raw(` type="` + rowTypeXML(rowType) + `"`)
 	}
 	x.raw(">\n")
-	for _, f := range columns {
-		cell, err := xmlFieldCell(current.FieldByIndex(f.index), f.typ, f.optional)
+	for i := range columns {
+		f := &columns[i]
+		cell, err := xmlFieldCell(current.FieldByIndex(f.index), f)
 		if err != nil {
 			x.fail(err)
 			return
 		}
 		// An updated row starts as a copy of its original row.
 		if cell.state == "missing" && original.IsValid() {
-			if cell, err = xmlFieldCell(original.FieldByIndex(f.index), f.typ, f.optional); err != nil {
+			if cell, err = xmlFieldCell(original.FieldByIndex(f.index), f); err != nil {
 				x.fail(err)
 				return
 			}
@@ -437,8 +464,9 @@ func (x *driverXMLWriter) row(d dataset, columns []field, rv reflect.Value) {
 	if rowType == RowUpdate {
 		x.raw("\t\t\t\t<OrgRow>\n")
 		if original.IsValid() {
-			for _, f := range columns {
-				cell, err := xmlFieldCell(original.FieldByIndex(f.index), f.typ, f.optional)
+			for i := range columns {
+				f := &columns[i]
+				cell, err := xmlFieldCell(original.FieldByIndex(f.index), f)
 				if err != nil {
 					x.fail(err)
 					return
@@ -451,7 +479,7 @@ func (x *driverXMLWriter) row(d dataset, columns []field, rv reflect.Value) {
 	x.raw("\t\t\t</Row>\n")
 }
 
-func (x *driverXMLWriter) cell(f field, cell xmlCell, indent string, saved bool) {
+func (x *driverXMLWriter) cell(f *field, cell xmlCell, indent string, saved bool) {
 	if cell.absent() {
 		// The drivers hold an unset BOOLEAN as false and write it as 0; a
 		// saved row they never filled has no cells.
@@ -462,7 +490,7 @@ func (x *driverXMLWriter) cell(f field, cell xmlCell, indent string, saved bool)
 	}
 	x.raw(indent)
 	x.raw(`<Col id="`)
-	x.text(f.name)
+	x.name(f)
 	x.raw(`">`)
 	if cell.blob.IsValid() {
 		x.blob(cell)

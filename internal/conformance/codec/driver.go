@@ -24,6 +24,13 @@ func NormalizeScalar(dataType, state, lexical string) (string, string) {
 	return cell.State, cell.Lexical
 }
 
+// NormalizeUpperScalar is NormalizeScalar for a type already defaulted to
+// STRING when empty and in upper case, so it is not converted again per cell.
+func NormalizeUpperScalar(upperType, state, lexical string) (string, string) {
+	cell := normalizeUpperSourceCell(upperType, protocol.Cell{State: state, Lexical: lexical})
+	return cell.State, cell.Lexical
+}
+
 // NormalizeConstScalar converts a constant column value: only BOOLEAN
 // changes (to 1 or 0); other values are written as given.
 func NormalizeConstScalar(dataType, state, lexical string) (string, string) {

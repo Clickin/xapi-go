@@ -16,12 +16,15 @@ type field struct {
 	constValue                          string
 	hasConstValue                       bool
 	size                                int
+	plan                                valuePlan
 }
 type dataset struct {
 	name         string
 	index        []int
 	elem         reflect.Type
 	fields       []field
+	columns      []field // fields that are not constants, in order
+	constants    []field
 	lookup       map[string]int
 	tracked      bool
 	rowTypeIndex []int
@@ -72,6 +75,7 @@ func compileSchema(t reflect.Type) (*schema, error) {
 			if err := validateFieldType(sf.Type, f.typ, sf.Name); err != nil {
 				return nil, err
 			}
+			f.plan = compileValuePlan(sf.Type, f.typ, f.name)
 			s.params = append(s.params, f)
 		}
 		if id := kv["dataset"]; id != "" {
@@ -119,7 +123,15 @@ func compileSchema(t reflect.Type) (*schema, error) {
 					orgRowIndex = []int{j}
 				}
 			}
-			s.datasets = append(s.datasets, dataset{name: id, index: []int{i}, elem: et, fields: fs, lookup: lookup, tracked: tracked, rowTypeIndex: rowTypeIndex, orgRowIndex: orgRowIndex})
+			var columns, constants []field
+			for _, f := range fs {
+				if f.constant {
+					constants = append(constants, f)
+				} else {
+					columns = append(columns, f)
+				}
+			}
+			s.datasets = append(s.datasets, dataset{name: id, index: []int{i}, elem: et, fields: fs, columns: columns, constants: constants, lookup: lookup, tracked: tracked, rowTypeIndex: rowTypeIndex, orgRowIndex: orgRowIndex})
 		}
 	}
 	schemas.Store(t, s)
@@ -158,6 +170,7 @@ func fields(t reflect.Type) ([]field, error) {
 		n := newField(sf, []int{i}, kv, id)
 		n.constant = constant
 		n.typ = typ
+		n.plan = compileValuePlan(sf.Type, n.typ, n.name)
 		if raw, ok := kv["size"]; ok {
 			v, err := strconv.Atoi(raw)
 			if err != nil || v <= 0 {
