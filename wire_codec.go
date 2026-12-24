@@ -223,11 +223,17 @@ func applyWireDocument(dst any, doc wireDocument, o options) error {
 			}
 		}
 		target := root.FieldByIndex(d.index)
+		constants := make(map[string]wireCell, len(wd.constants))
+		for _, c := range wd.constants {
+			if _, ok := constants[c.id]; !ok {
+				constants[c.id] = c.cell
+			}
+		}
 		for i, wr := range wd.rows {
 			rv := reflect.New(d.elem).Elem()
 			for _, cf := range d.fields {
 				if cf.constant {
-					if err := assignWireCell(rv.FieldByIndex(cf.index), findColumnCell(wd, cf.name), cf.typ, o); err != nil {
+					if err := assignWireCell(rv.FieldByIndex(cf.index), constants[cf.name], cf.typ, o); err != nil {
 						return &PathError{Path: fmt.Sprintf("%s[%d].%s", wd.id, i, cf.name), Err: err}
 					}
 				}
@@ -257,9 +263,9 @@ func applyWireDocument(dst any, doc wireDocument, o options) error {
 					return err
 				}
 				if wr.original != nil {
-					applyWireConstants(tr.FieldByName("Current"), wd, *d, o)
+					applyWireConstants(tr.FieldByName("Current"), constants, *d, o)
 					org := reflect.New(d.elem)
-					applyWireConstants(org.Elem(), wd, *d, o)
+					applyWireConstants(org.Elem(), constants, *d, o)
 					if err := applyWireRow(org.Elem(), *wr.original, *d, o); err != nil {
 						return err
 					}
@@ -273,12 +279,12 @@ func applyWireDocument(dst any, doc wireDocument, o options) error {
 	}
 	return nil
 }
-func applyWireConstants(dst reflect.Value, wd wireDataset, d dataset, o options) {
+func applyWireConstants(dst reflect.Value, constants map[string]wireCell, d dataset, o options) {
 	for _, f := range d.fields {
 		if !f.constant {
 			continue
 		}
-		_ = assignWireCell(dst.FieldByIndex(f.index), findColumnCell(wd, f.name), f.typ, o)
+		_ = assignWireCell(dst.FieldByIndex(f.index), constants[f.name], f.typ, o)
 	}
 }
 
@@ -294,17 +300,9 @@ func applyWireRow(dst reflect.Value, row wireRow, d dataset, o options) error {
 	return nil
 }
 
-func findColumnCell(d wireDataset, id string) wireCell {
-	for _, c := range d.constants {
-		if c.id == id {
-			return c.cell
-		}
-	}
-	return wireCell{state: "missing"}
-}
 func assignWireCell(dst reflect.Value, cell wireCell, typ string, o options) error {
 	switch cell.state {
-	case "missing":
+	case "missing", "": // "" is a cell the payload does not contain
 		return nil
 	case "null":
 		return assignNull(dst)
