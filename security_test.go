@@ -435,3 +435,77 @@ func TestJSONPolicies(t *testing.T) {
 		t.Fatal("null policy ignored")
 	}
 }
+
+type sparseRow struct {
+	First string `xapi:"col=c0,type=STRING"`
+	Const string `xapi:"const=k,type=STRING"`
+}
+
+func TestSSVShortRowsCostOnlyTheirOwnSize(t *testing.T) {
+	const n = 1000
+	var b strings.Builder
+	b.WriteString("SSV:utf-8\x1eDataset:d\x1e_Const_\x1fk=1\x1e_RowType_")
+	for i := range n {
+		fmt.Fprintf(&b, "\x1fc%d", i)
+	}
+	b.WriteString("\x1e" + strings.Repeat("N\x1e", n) + "\x1e")
+	payload := []byte(b.String())
+	allocated := testing.Benchmark(func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			var out struct {
+				Rows []sparseRow `xapi:"dataset=d"`
+			}
+			if err := Unmarshal(payload, &out, NexacroSSV); err != nil {
+				b.Fatal(err)
+			}
+			if len(out.Rows) != n || out.Rows[0] != (sparseRow{Const: "1"}) {
+				b.Fatalf("rows = %d, first = %+v", len(out.Rows), out.Rows[0])
+			}
+		}
+	}).AllocedBytesPerOp()
+	if allocated > 8<<20 {
+		t.Fatalf("%d byte payload allocated %d bytes", len(payload), allocated)
+	}
+}
+
+func TestSSVRepeatedParameterReplacesTheFirst(t *testing.T) {
+	var out struct {
+		A string `xapi:"param=a,type=STRING"`
+		B string `xapi:"param=b,type=STRING"`
+	}
+	if err := Unmarshal([]byte("SSV:utf-8\x1ea=1\x1fb=2\x1ea=3\x1e"), &out, NexacroSSV); err != nil {
+		t.Fatal(err)
+	}
+	if out.A != "3" || out.B != "2" {
+		t.Fatalf("got %+v", out)
+	}
+}
+
+func TestUndeclaredColumnKeepsZeroValue(t *testing.T) {
+	type row struct {
+		A string `xapi:"col=a,type=STRING"`
+		B string `xapi:"col=b,type=STRING"`
+	}
+	type narrow struct {
+		A string `xapi:"col=a,type=STRING"`
+	}
+	in := struct {
+		Rows []narrow `xapi:"dataset=d"`
+	}{Rows: []narrow{{A: "1"}}}
+	for _, p := range []Profile{NexacroXML4000, NexacroJSON10, NexacroSSV, NexacroBinary5000} {
+		wire, err := Marshal(in, p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out struct {
+			Rows []row `xapi:"dataset=d"`
+		}
+		if err := Unmarshal(wire, &out, p); err != nil {
+			t.Fatalf("%v: %v", p, err)
+		}
+		if len(out.Rows) != 1 || out.Rows[0] != (row{A: "1"}) {
+			t.Fatalf("%v: got %+v", p, out.Rows)
+		}
+	}
+}

@@ -157,6 +157,7 @@ func decodeSSV(r io.Reader, dst any, o options, p Profile) error {
 		return fmt.Errorf("xapi: empty SSV code page")
 	}
 	doc := wireDocument{}
+	paramIndex := map[string]int{}
 	for i := 1; i < len(records); {
 		rec := records[i]
 		if rec == "" {
@@ -180,7 +181,12 @@ func decodeSSV(r io.Reader, dst any, o options, p Profile) error {
 			if e != nil {
 				return e
 			}
-			doc.parameters = appendOrReplaceSSVParam(doc.parameters, param)
+			if at, ok := paramIndex[param.id]; ok {
+				doc.parameters[at] = param
+				continue
+			}
+			paramIndex[param.id] = len(doc.parameters)
+			doc.parameters = append(doc.parameters, param)
 		}
 		i++
 	}
@@ -230,15 +236,6 @@ func parseSSVParameter(record string, p Profile) (wireParameter, error) {
 		cell.state, cell.lexical = decodeSSVCell(value, p)
 	}
 	return wireParameter{id: id, typ: typ, size: size, cell: cell}, nil
-}
-func appendOrReplaceSSVParam(ps []wireParameter, p wireParameter) []wireParameter {
-	for i := range ps {
-		if ps[i].id == p.id {
-			ps[i] = p
-			return ps
-		}
-	}
-	return append(ps, p)
 }
 func parseSSVDataset(records []string, start int, p Profile, o options, unit string) (wireDataset, int, error) {
 	d := wireDataset{id: strings.TrimPrefix(records[start], "Dataset:")}
@@ -373,11 +370,8 @@ func parseSSVRow(record string, cols []wireColumn, p Profile, strict bool, unit 
 		return wireRow{}, nil
 	}
 	row := wireRow{typ: parseSSVRowType(fields[0]), values: map[string]wireCell{}}
-	for i, c := range cols {
-		if i+1 >= len(fields) {
-			row.values[c.id] = wireCell{state: "missing"}
-			continue
-		}
+	// Columns the row leaves out stay absent, so a short row costs only its own size.
+	for i, c := range cols[:minInt(len(cols), len(fields)-1)] {
 		state, lexical := decodeSSVCell(fields[i+1], p)
 		row.values[c.id] = wireCell{state: state, lexical: lexical}
 	}
