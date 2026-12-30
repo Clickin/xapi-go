@@ -2,14 +2,14 @@ package xapi
 
 import (
 	"bytes"
-	"encoding/base64"
 	"encoding/binary"
 	"fmt"
 	"io"
 	"math"
 	"strconv"
-	"strings"
-	"time"
+
+	driver "github.com/Clickin/xapi-go/internal/conformance/codec"
+	"github.com/Clickin/xapi-go/internal/conformance/protocol"
 )
 
 const (
@@ -20,25 +20,24 @@ const (
 	binaryMaxCount     = 100000
 )
 
-type binaryReader struct{ r *bytes.Reader }
+type binaryReader struct{ data []byte }
 
-func newBinaryReader(b []byte) *binaryReader { return &binaryReader{bytes.NewReader(b)} }
-func (r *binaryReader) remaining() int       { return r.r.Len() }
+func newBinaryReader(b []byte) *binaryReader { return &binaryReader{b} }
+func (r *binaryReader) remaining() int       { return len(r.data) }
+func (r *binaryReader) bytes(n int) ([]byte, error) {
+	if n < 0 || n > len(r.data) {
+		return nil, io.ErrUnexpectedEOF
+	}
+	b := r.data[:n:n]
+	r.data = r.data[n:]
+	return b, nil
+}
 func (r *binaryReader) u16() (uint16, error) {
-	var b [2]byte
-	_, e := io.ReadFull(r.r, b[:])
-	return binary.BigEndian.Uint16(b[:]), e
-}
-func (r *binaryReader) i16() (int16, error) { v, e := r.u16(); return int16(v), e }
-func (r *binaryReader) i32() (int32, error) {
-	var b [4]byte
-	_, e := io.ReadFull(r.r, b[:])
-	return int32(binary.BigEndian.Uint32(b[:])), e
-}
-func (r *binaryReader) f64() (float64, error) {
-	var b [8]byte
-	_, e := io.ReadFull(r.r, b[:])
-	return math.Float64frombits(binary.BigEndian.Uint64(b[:])), e
+	b, e := r.bytes(2)
+	if e != nil {
+		return 0, e
+	}
+	return binary.BigEndian.Uint16(b), nil
 }
 func (r *binaryReader) length() (int, error) {
 	first, e := r.u16()
@@ -58,14 +57,6 @@ func (r *binaryReader) length() (int, error) {
 	}
 	return int(n), nil
 }
-func (r *binaryReader) bytes(n int) ([]byte, error) {
-	if n < 0 || n > binaryMaxPayload || n > r.remaining() {
-		return nil, fmt.Errorf("xapi: invalid binary length %d", n)
-	}
-	b := make([]byte, n)
-	_, e := io.ReadFull(r.r, b)
-	return b, e
-}
 func (r *binaryReader) shortString() (string, error) {
 	n, e := r.u16()
 	if e != nil {
@@ -75,13 +66,8 @@ func (r *binaryReader) shortString() (string, error) {
 	return string(b), e
 }
 
-type binaryValue struct {
-	tag   uint16
-	value any
-}
-
 func decodeBinary(r io.Reader, dst any, o options, p Profile) error {
-	b, e := io.ReadAll(&documentReader{r: r, max: o.limits.MaxDocumentBytes})
+	b, e := readWireBytes(r, min(o.limits.MaxDocumentBytes, binaryMaxPayload))
 	if e != nil {
 		return e
 	}
@@ -89,10 +75,7 @@ func decodeBinary(r io.Reader, dst any, o options, p Profile) error {
 	if e != nil {
 		return e
 	}
-	if e = enforceWireDocumentLimits(doc, o); e != nil {
-		return e
-	}
-	return applyWireDocument(dst, doc, o)
+	return applyWireDocument(dst, doc, o, p)
 }
 func parseBinary(b []byte, o options) (wireDocument, error) {
 	if len(b) == 0 {
@@ -153,9 +136,7 @@ func readBinaryVariables(r *binaryReader, doc *wireDocument, o options) error {
 	if e != nil {
 		return e
 	}
-	if int(count) > binaryMaxCount {
-		return fmt.Errorf("xapi: too many binary variables")
-	}
+	var text scalarBuffer
 	for i := 0; i < int(count); i++ {
 		id, e := br.shortString()
 		if e != nil {
@@ -165,17 +146,19 @@ func readBinaryVariables(r *binaryReader, doc *wireDocument, o options) error {
 		if e != nil {
 			return e
 		}
-		v, e := readBinaryValue(br, tag)
+		typ := driver.BinaryVariantType(tag)
+		c, e := readBinaryCell(br, tag, typ, o, &text)
 		if e != nil {
 			return e
 		}
-		state, lex := binaryCell(v, binaryVariantType(tag))
-		doc.parameters = append(doc.parameters, wireParameter{id: id, typ: binaryVariantType(tag), cell: wireCell{state: state, lexical: lex}})
-		_ = i
+		doc.parameters = append(doc.parameters, protocol.Parameter{ID: id, Type: typ, State: c.State, Lexical: c.Lexical})
 	}
 	return ensureBinaryBlockEmpty(br, "variables")
 }
 func readBinaryDataset(r *binaryReader, doc *wireDocument, o options) error {
+	if len(doc.datasets) >= o.limits.MaxDatasets {
+		return fmt.Errorf("xapi: dataset limit exceeded")
+	}
 	v, e := r.u16()
 	if e != nil {
 		return e
@@ -217,10 +200,11 @@ func readBinaryDataset(r *binaryReader, doc *wireDocument, o options) error {
 	if e != nil {
 		return e
 	}
-	if int(cc) > binaryMaxCount {
+	if int(cc) > o.limits.MaxColumns {
 		return fmt.Errorf("xapi: too many binary constants")
 	}
-	d := wireDataset{id: alias, alias: alias}
+	var text scalarBuffer
+	d := wireDataset{id: alias}
 	for i := 0; i < int(cc); i++ {
 		id, e := cr.shortString()
 		if e != nil {
@@ -230,12 +214,12 @@ func readBinaryDataset(r *binaryReader, doc *wireDocument, o options) error {
 		if e != nil {
 			return e
 		}
-		v, e := readBinaryValue(cr, tag)
+		typ := driver.BinaryVariantType(tag)
+		c, e := readBinaryCell(cr, tag, typ, o, &text)
 		if e != nil {
 			return e
 		}
-		st, lex := binaryCell(v, binaryVariantType(tag))
-		d.constants = append(d.constants, wireColumn{id: id, typ: binaryVariantType(tag), constant: true, cell: wireCell{state: st, lexical: lex}})
+		d.constants = append(d.constants, protocol.ConstColumn{ID: id, Type: typ, Value: c})
 	}
 	if e = ensureBinaryBlockEmpty(cr, "constants"); e != nil {
 		return e
@@ -244,8 +228,8 @@ func readBinaryDataset(r *binaryReader, doc *wireDocument, o options) error {
 	if e != nil {
 		return e
 	}
-	if int(count) > binaryMaxCount {
-		return fmt.Errorf("xapi: too many binary columns")
+	if int(count)+int(cc) > o.limits.MaxColumns {
+		return fmt.Errorf("xapi: column limit exceeded")
 	}
 	for i := 0; i < int(count); i++ {
 		id, e := hr.shortString()
@@ -256,7 +240,7 @@ func readBinaryDataset(r *binaryReader, doc *wireDocument, o options) error {
 		if e != nil {
 			return e
 		}
-		size, e := hr.u16()
+		_, e = hr.u16()
 		if e != nil {
 			return e
 		}
@@ -264,18 +248,16 @@ func readBinaryDataset(r *binaryReader, doc *wireDocument, o options) error {
 		if e != nil {
 			return e
 		}
-		c := wireColumn{id: id, typ: binaryColumnType(code), size: intString(int(size))}
+		c := protocol.Column{ID: id, Type: driver.BinaryColumnType(code)}
 		if attr&0xf000 == 0x6000 {
 			n, e := hr.u16()
 			if e != nil {
 				return e
 			}
-			sum, e := hr.bytes(int(n))
+			_, e = hr.bytes(int(n))
 			if e != nil {
 				return e
 			}
-			c.prop = "SUM"
-			c.sum = string(sum)
 		}
 		d.columns = append(d.columns, c)
 	}
@@ -297,62 +279,30 @@ func readBinaryDataset(r *binaryReader, doc *wireDocument, o options) error {
 		if rowLen < 2 {
 			return fmt.Errorf("xapi: invalid binary row length")
 		}
+		if doc.rowCount >= o.limits.MaxRows || len(d.rows) >= binaryMaxCount {
+			return fmt.Errorf("xapi: row limit exceeded")
+		}
 		body, e := r.bytes(rowLen - 2)
 		if e != nil {
 			return e
 		}
 		rr := newBinaryReader(body)
-		count, e := rr.u16()
+		row, e := readBinaryRow(rr, &doc.cells, &text, d.columns, binaryRowType(rowCode), o)
 		if e != nil {
 			return e
 		}
-		if int(count) > binaryMaxCount {
-			return fmt.Errorf("xapi: too many binary row values")
-		}
-		row := wireRow{typ: binaryRowType(rowCode), values: map[string]wireCell{}}
-		for i := 0; i < int(count); i++ {
-			tag, e := rr.u16()
-			if e != nil {
-				return e
-			}
-			v, e := readBinaryValue(rr, tag)
-			if e != nil {
-				return e
-			}
-			if i < len(d.columns) {
-				st, lex := binaryCell(v, d.columns[i].typ)
-				row.values[d.columns[i].id] = wireCell{state: st, lexical: lex}
-			}
-		}
 		if row.typ == RowUpdate {
-			saved, e := rr.u16()
+			org, e := readBinaryRow(rr, &doc.cells, &text, d.columns, rowOriginal, o)
 			if e != nil {
 				return e
 			}
-			org := &wireRow{typ: rowTypeOriginal, values: map[string]wireCell{}}
-			for i := 0; i < int(saved); i++ {
-				tag, e := rr.u16()
-				if e != nil {
-					return e
-				}
-				v, e := readBinaryValue(rr, tag)
-				if e != nil {
-					return e
-				}
-				if i < len(d.columns) {
-					st, lex := binaryCell(v, d.columns[i].typ)
-					org.values[d.columns[i].id] = wireCell{state: st, lexical: lex}
-				}
-			}
-			row.original = org
+			row.original = &org
 		}
 		if rr.remaining() != 0 {
 			return fmt.Errorf("xapi: trailing binary row")
 		}
+		doc.rowCount++
 		d.rows = append(d.rows, row)
-		if len(d.rows) > binaryMaxCount {
-			return fmt.Errorf("xapi: too many binary rows")
-		}
 	}
 	doc.datasets = append(doc.datasets, d)
 	return nil
@@ -363,113 +313,95 @@ func ensureBinaryBlockEmpty(r *binaryReader, kind string) error {
 	}
 	return nil
 }
-func readBinaryValue(r *binaryReader, tag uint16) (binaryValue, error) {
+func readBinaryRow(r *binaryReader, cells *cellBlock, text *scalarBuffer, cols []protocol.Column, typ RowType, o options) (wireRow, error) {
+	count, e := r.u16()
+	if e != nil {
+		return wireRow{}, e
+	}
+	if int(count) > r.remaining()/2 {
+		return wireRow{}, io.ErrUnexpectedEOF
+	}
+	row := wireRow{typ: typ, values: cells.take(min(int(count), len(cols)))}
+	for i := range int(count) {
+		tag, e := r.u16()
+		if e != nil {
+			return wireRow{}, e
+		}
+		t := driver.BinaryVariantType(tag)
+		if i < len(cols) {
+			t = cols[i].Type
+		}
+		c, e := readBinaryCell(r, tag, t, o, text)
+		if e != nil {
+			return wireRow{}, e
+		}
+		if i < len(cols) {
+			row.values[i] = c
+		}
+	}
+	return row, nil
+}
+func readBinaryCell(r *binaryReader, tag uint16, typ string, o options, text *scalarBuffer) (protocol.Cell, error) {
+	var s string
 	switch tag {
 	case 0, 1:
-		return binaryValue{tag: tag}, nil
+		return protocol.Cell{State: "null"}, nil
 	case 2:
-		v, e := r.i16()
-		return binaryValue{tag: tag, value: v != 0}, e
+		n, e := r.u16()
+		if e != nil {
+			return protocol.Cell{}, e
+		}
+		s = strconv.FormatBool(n != 0)
 	case 3:
-		v, e := r.i32()
-		return binaryValue{tag: tag, value: v}, e
-	case 4:
-		v, e := r.f64()
-		return binaryValue{tag: tag, value: v}, e
-	case 21, 40:
+		b, e := r.bytes(4)
+		if e != nil {
+			return protocol.Cell{}, e
+		}
+		s = text.integer(int64(int32(binary.BigEndian.Uint32(b))))
+	case 4, 41:
+		b, e := r.bytes(8)
+		if e != nil {
+			return protocol.Cell{}, e
+		}
+		n := math.Float64frombits(binary.BigEndian.Uint64(b))
+		if tag == 41 {
+			s = driver.FormatBinaryEpoch(n, typ)
+		} else {
+			s = driver.JavaDouble(n)
+		}
+	case 21, 26, 40:
 		n, e := r.length()
 		if e != nil {
-			return binaryValue{}, e
+			return protocol.Cell{}, e
 		}
 		b, e := r.bytes(n)
-		return binaryValue{tag: tag, value: string(b)}, e
-	case 26:
-		n, e := r.length()
 		if e != nil {
-			return binaryValue{}, e
+			return protocol.Cell{}, e
 		}
-		b, e := r.bytes(n)
-		return binaryValue{tag: tag, value: b}, e
-	case 41:
-		v, e := r.f64()
-		return binaryValue{tag: tag, value: v}, e
+		if tag == 26 || typ == "BLOB" {
+			if int64(n) > o.limits.MaxBlobBytes {
+				return protocol.Cell{}, fmt.Errorf("xapi: blob limit exceeded")
+			}
+			return protocol.Cell{State: "raw", Lexical: string(b)}, nil
+		}
+		if int64(n) > o.limits.MaxScalarBytes {
+			return protocol.Cell{}, fmt.Errorf("xapi: scalar limit exceeded")
+		}
+		text.Reset()
+		text.Write(b)
+		s = text.String()
 	default:
-		return binaryValue{}, fmt.Errorf("xapi: invalid PlatformBinary value type 0x%04x", tag)
+		return protocol.Cell{}, fmt.Errorf("xapi: invalid PlatformBinary value type 0x%04x", tag)
 	}
+	if int64(len(s)) > o.limits.MaxScalarBytes {
+		return protocol.Cell{}, fmt.Errorf("xapi: scalar limit exceeded")
+	}
+	if s == "" {
+		return protocol.Cell{State: "empty"}, nil
+	}
+	return protocol.Cell{State: "value", Lexical: s}, nil
 }
-func binaryCell(v binaryValue, typ string) (string, string) {
-	if v.tag == 0 || v.tag == 1 {
-		return "empty", ""
-	}
-	switch x := v.value.(type) {
-	case string:
-		if x == "" {
-			return "empty", ""
-		}
-		if strings.EqualFold(typ, "BLOB") || strings.EqualFold(typ, "FILE") {
-			return "value", base64.StdEncoding.EncodeToString([]byte(x))
-		}
-		return "value", x
-	case []byte:
-		return "value", base64.StdEncoding.EncodeToString(x)
-	case bool:
-		if x {
-			return "value", "true"
-		}
-		return "value", "false"
-	case int32:
-		return "value", strconv.FormatInt(int64(x), 10)
-	case float64:
-		if v.tag == 41 {
-			return "value", formatBinaryEpoch(int64(x), typ)
-		}
-		return "value", strconv.FormatFloat(x, 'g', -1, 64)
-	default:
-		return "value", fmt.Sprint(x)
-	}
-}
-func binaryVariantType(tag uint16) string {
-	switch tag {
-	case 2:
-		return "BOOLEAN"
-	case 3:
-		return "INT"
-	case 4:
-		return "DOUBLE"
-	case 21:
-		return "STRING"
-	case 26:
-		return "BLOB"
-	case 40:
-		return "BIGDECIMAL"
-	case 41:
-		return "DATETIME"
-	default:
-		return "UNDEFINED"
-	}
-}
-func binaryColumnType(code uint16) string {
-	switch code {
-	case 1:
-		return "STRING"
-	case 2:
-		return "INT"
-	case 3:
-		return "DOUBLE"
-	case 4:
-		return "BIGDECIMAL"
-	case 5:
-		return "DATE"
-	case 6:
-		return "TIME"
-	case 7:
-		return "DATETIME"
-	case 8:
-		return "BLOB"
-	default:
-		return "UNDEFINED"
-	}
-}
+
 func binaryRowType(code uint16) RowType {
 	switch code {
 	case 2:
@@ -484,45 +416,56 @@ func binaryRowType(code uint16) RowType {
 }
 
 func encodeBinary(w io.Writer, src any, o options, p Profile) error {
-	doc, e := wireDocumentFromValue(src, o)
+	doc, e := wireDocumentFromValue(src, o, p)
 	if e != nil {
 		return e
 	}
 	var out bytes.Buffer
-	vars := &bytes.Buffer{}
-	writeU16(vars, uint16(len(doc.parameters)))
-	for _, v := range doc.parameters {
-		if e = writeBinaryShortString(vars, v.id); e != nil {
-			return e
+	if len(doc.parameters) > math.MaxUint16 {
+		return fmt.Errorf("xapi: too many binary variables")
+	}
+	if len(doc.parameters) > 0 {
+		vars := &bytes.Buffer{}
+		writeU16(vars, uint16(len(doc.parameters)))
+		for _, v := range doc.parameters {
+			if e = writeBinaryShortString(vars, v.ID); e != nil {
+				return e
+			}
+			if e = writeBinaryTyped(vars, v.Type, driver.BinaryPrimitiveNullAsZero(v.Type, protocol.Cell{State: v.State, Lexical: v.Lexical})); e != nil {
+				return e
+			}
 		}
-		if e = writeBinaryTyped(vars, v.typ, v.cell); e != nil {
+		writeU16(&out, binaryVariableMark)
+		writeU16(&out, binaryVersion)
+		writeBinaryLength(&out, vars.Len())
+		out.Write(vars.Bytes())
+	}
+	for _, d := range doc.datasets {
+		if e = writeBinaryDataset(&out, d, min(o.limits.MaxDocumentBytes, binaryMaxPayload)); e != nil {
 			return e
 		}
 	}
-	writeU16(&out, binaryVariableMark)
-	writeU16(&out, binaryVersion)
-	writeBinaryLength(&out, vars.Len())
-	out.Write(vars.Bytes())
-	for _, d := range doc.datasets {
-		if e = writeBinaryDataset(&out, d); e != nil {
-			return e
-		}
+	if int64(out.Len()) > min(o.limits.MaxDocumentBytes, binaryMaxPayload) {
+		return errDocumentLimit
 	}
 	_, e = w.Write(out.Bytes())
 	return e
 }
-func writeBinaryDataset(out *bytes.Buffer, d wireDataset) error {
+func writeBinaryDataset(out *bytes.Buffer, d wireDataset, maxBytes int64) error {
+	if len(d.rows) > binaryMaxCount || len(d.columns) > math.MaxUint16 || len(d.constants) > math.MaxUint16 {
+		return fmt.Errorf("xapi: binary count exceeds limit")
+	}
 	header := &bytes.Buffer{}
-	if e := writeBinaryShortString(header, d.alias); e != nil {
+	if e := writeBinaryShortString(header, d.id); e != nil {
 		return e
 	}
 	cb := &bytes.Buffer{}
 	writeU16(cb, uint16(len(d.constants)))
 	for _, c := range d.constants {
-		if e := writeBinaryShortString(cb, c.id); e != nil {
+		if e := writeBinaryShortString(cb, c.ID); e != nil {
 			return e
 		}
-		if e := writeBinaryTyped(cb, c.typ, c.cell); e != nil {
+		if e := writeBinaryTyped(cb, c.Type, driver.BinaryConstCell(c.Type, c.Value)); e != nil {
 			return e
 		}
 	}
@@ -532,126 +475,54 @@ func writeBinaryDataset(out *bytes.Buffer, d wireDataset) error {
 	header.Write(cb.Bytes())
 	writeU16(header, uint16(len(d.columns)))
 	for _, c := range d.columns {
-		if e := writeBinaryShortString(header, c.id); e != nil {
+		if e := writeBinaryShortString(header, c.ID); e != nil {
 			return e
 		}
-		writeU16(header, binaryColumnCode(c.typ))
-		n, _ := strconv.Atoi(c.size)
+		writeU16(header, driver.BinaryColumnCode(c.Type))
+		size := c.Size
+		if size == "" {
+			size = driver.DefaultWireSize(c.Type)
+		}
+		n, e := strconv.ParseUint(size, 10, 16)
+		if e != nil {
+			return e
+		}
 		writeU16(header, uint16(n))
-		attr := uint16(1)
-		if strings.EqualFold(c.prop, "SUM") {
-			attr = 0x6000
-		}
-		writeU16(header, attr)
-		if attr&0xf000 == 0x6000 {
-			if e := writeBinaryShortString(header, c.sum); e != nil {
-				return e
-			}
-		}
+		writeU16(header, 1)
 	}
 	writeU16(out, binaryDatasetMark)
 	writeU16(out, binaryVersion)
 	writeBinaryLength(out, header.Len())
 	out.Write(header.Bytes())
+	var body bytes.Buffer
 	for _, row := range d.rows {
-		if e := writeBinaryRow(out, d, row); e != nil {
-			return e
+		body.Reset()
+		writeU16(&body, binaryRowCode(row.typ))
+		for r := &row; r != nil; r = r.original {
+			writeU16(&body, uint16(len(d.columns)))
+			for i, c := range d.columns {
+				if e := writeBinaryTyped(&body, c.Type, r.values[i]); e != nil {
+					return e
+				}
+			}
+		}
+		writeBinaryLength(out, body.Len())
+		out.Write(body.Bytes())
+		if int64(out.Len()) > maxBytes {
+			return errDocumentLimit
 		}
 	}
 	writeU32(out, 0)
 	return nil
 }
-func writeBinaryRow(out *bytes.Buffer, d wireDataset, row wireRow) error {
-	body := &bytes.Buffer{}
-	writeU16(body, binaryRowCode(row.typ))
-	writeU16(body, uint16(len(d.columns)))
-	for _, c := range d.columns {
-		if e := writeBinaryTyped(body, c.typ, row.values[c.id]); e != nil {
-			return e
-		}
-	}
-	if row.typ == RowUpdate {
-		if row.original == nil {
-			writeU16(body, 0)
-		} else {
-			writeU16(body, uint16(len(d.columns)))
-			for _, c := range d.columns {
-				if e := writeBinaryTyped(body, c.typ, row.original.values[c.id]); e != nil {
-					return e
-				}
-			}
-		}
-	}
-	writeBinaryLength(out, body.Len())
-	out.Write(body.Bytes())
-	return nil
-}
-func writeBinaryTyped(out *bytes.Buffer, typ string, c wireCell) error {
-	if c.state != "value" && c.state != "empty" {
-		writeU16(out, 0)
+func writeBinaryTyped(out *bytes.Buffer, typ string, c protocol.Cell) error {
+	if c.State == "raw" {
+		writeU16(out, 26)
+		writeBinaryLength(out, len(c.Lexical))
+		out.WriteString(c.Lexical)
 		return nil
 	}
-	switch strings.ToUpper(typ) {
-	case "STRING", "CHAR":
-		writeU16(out, 21)
-		return writeBinaryLengthBytes(out, []byte(c.lexical))
-	case "SHORT", "USHORT", "INT", "UINT", "BOOLEAN":
-		n, e := strconv.ParseInt(strings.ReplaceAll(strings.TrimSpace(c.lexical), ",", ""), 10, 32)
-		if e != nil {
-			return e
-		}
-		writeU16(out, 3)
-		writeI32(out, int32(n))
-	case "LONG", "ULONG", "DECIMAL", "BIGDECIMAL":
-		writeU16(out, 40)
-		return writeBinaryLengthBytes(out, []byte(c.lexical))
-	case "FLOAT", "DOUBLE":
-		n, e := strconv.ParseFloat(strings.TrimSpace(c.lexical), 64)
-		if e != nil {
-			return e
-		}
-		writeU16(out, 4)
-		writeF64(out, n)
-	case "DATE", "TIME", "DATETIME":
-		n, e := parseBinaryEpoch(c.lexical)
-		if e != nil {
-			return e
-		}
-		writeU16(out, 41)
-		writeF64(out, float64(n))
-	case "BLOB", "FILE":
-		b, e := base64.StdEncoding.DecodeString(c.lexical)
-		if e != nil {
-			return e
-		}
-		writeU16(out, 26)
-		return writeBinaryLengthBytes(out, b)
-	default:
-		writeU16(out, 0)
-	}
-	return nil
-}
-func binaryColumnCode(t string) uint16 {
-	switch strings.ToUpper(t) {
-	case "STRING", "CHAR":
-		return 1
-	case "SHORT", "USHORT", "INT", "UINT", "BOOLEAN":
-		return 2
-	case "FLOAT", "DOUBLE":
-		return 3
-	case "LONG", "ULONG", "DECIMAL", "BIGDECIMAL":
-		return 4
-	case "DATE":
-		return 5
-	case "TIME":
-		return 6
-	case "DATETIME":
-		return 7
-	case "BLOB", "FILE":
-		return 8
-	default:
-		return 0
-	}
+	return driver.WriteBinaryTypedValue(out, typ, c)
 }
 func binaryRowCode(t RowType) uint16 {
 	switch t {
@@ -666,70 +537,6 @@ func binaryRowCode(t RowType) uint16 {
 	}
 }
 
-// parseBinaryEpoch reads a date lexical (yyyyMMddHHmmssSSS, yyyyMMddHHmmss,
-// yyyyMMdd, HHmmssSSS or HHmmss) as UTC epoch milliseconds, which is how
-// PlatformBinary carries every date type.
-func parseBinaryEpoch(s string) (int64, error) {
-	s = strings.TrimSpace(s)
-	field := func(from, to int) (int, bool) {
-		n, err := strconv.Atoi(s[from:to])
-		return n, err == nil
-	}
-	year, month, day, hour, minute, second, millis := 1970, 1, 1, 0, 0, 0, 0
-	ok := true
-	set := func(dst *int, from, to int) {
-		if n, good := field(from, to); good {
-			*dst = n
-		} else {
-			ok = false
-		}
-	}
-	switch len(s) {
-	case 17, 14, 8:
-		set(&year, 0, 4)
-		set(&month, 4, 6)
-		set(&day, 6, 8)
-		if len(s) >= 14 {
-			set(&hour, 8, 10)
-			set(&minute, 10, 12)
-			set(&second, 12, 14)
-		}
-		if len(s) == 17 {
-			set(&millis, 14, 17)
-		}
-	case 9, 6:
-		set(&hour, 0, 2)
-		set(&minute, 2, 4)
-		set(&second, 4, 6)
-		if len(s) == 9 {
-			set(&millis, 6, 9)
-		}
-	default:
-		ok = false
-	}
-	if !ok {
-		if t, e := time.Parse(time.RFC3339Nano, s); e == nil {
-			return t.UnixMilli(), nil
-		}
-		return 0, fmt.Errorf("xapi: invalid PlatformBinary time %q", s)
-	}
-	return time.Date(year, time.Month(month), day, hour, minute, second, millis*int(time.Millisecond), time.UTC).UnixMilli(), nil
-}
-
-// formatBinaryEpoch writes UTC epoch milliseconds as the lexical of the
-// date type.
-func formatBinaryEpoch(ms int64, typ string) string {
-	t := time.UnixMilli(ms).UTC()
-	millis := fmt.Sprintf("%03d", t.Nanosecond()/int(time.Millisecond))
-	switch strings.ToUpper(typ) {
-	case "DATE":
-		return t.Format("20060102")
-	case "TIME":
-		return t.Format("150405") + millis
-	default:
-		return t.Format("20060102150405") + millis
-	}
-}
 func writeU16(b *bytes.Buffer, n uint16) {
 	var x [2]byte
 	binary.BigEndian.PutUint16(x[:], n)
@@ -740,26 +547,12 @@ func writeU32(b *bytes.Buffer, n uint32) {
 	binary.BigEndian.PutUint32(x[:], n)
 	b.Write(x[:])
 }
-func writeI32(b *bytes.Buffer, n int32) { writeU32(b, uint32(n)) }
-func writeF64(b *bytes.Buffer, n float64) {
-	var x [8]byte
-	binary.BigEndian.PutUint64(x[:], math.Float64bits(n))
-	b.Write(x[:])
-}
 func writeBinaryLength(b *bytes.Buffer, n int) {
 	if n < 32768 {
 		writeU16(b, uint16(n))
 	} else {
 		writeU32(b, uint32(n)|0x80000000)
 	}
-}
-func writeBinaryLengthBytes(b *bytes.Buffer, p []byte) error {
-	if len(p) > binaryMaxPayload {
-		return fmt.Errorf("xapi: binary value exceeds limit")
-	}
-	writeBinaryLength(b, len(p))
-	b.Write(p)
-	return nil
 }
 func writeBinaryShortString(b *bytes.Buffer, s string) error {
 	if len(s) > 32767 {

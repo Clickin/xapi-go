@@ -55,20 +55,24 @@ func TestBinaryRejectsTruncatedPayload(t *testing.T) {
 	}
 }
 
-func TestSSVCustomSeparators(t *testing.T) {
+func TestSSVJavaIgnoresCustomSeparators(t *testing.T) {
 	input := formatDocument{Rows: []formatRow{{ID: 3, Name: "ok"}}}
 	wire, err := Marshal(input, XPlatformSSV, WithSSVSeparators("|", "~"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Contains(wire, []byte("SSV:utf-8~Dataset:d~")) {
-		t.Fatalf("custom SSV framing missing: %q", wire)
+	if !bytes.Contains(wire, []byte("SSV:UTF-8\x1eDataset:d\x1e")) {
+		t.Fatalf("expected Java SSV framing: %q", wire)
 	}
 	var got formatDocument
 	if err := Unmarshal(wire, &got, XPlatformSSV, WithSSVSeparators("|", "~")); err != nil {
 		t.Fatal(err)
 	}
 	if len(got.Rows) != 1 || got.Rows[0] != input.Rows[0] {
-		t.Fatalf("custom SSV roundtrip: %#v", got)
+		t.Fatalf("Java SSV roundtrip: %#v", got)
+	}
+	got = formatDocument{}
+	if err := Unmarshal([]byte("SSV:utf-8~Dataset:d~_RowType_|id:INT~N|3~~"), &got, XPlatformSSV, WithSSVSeparators("|", "~")); err != nil || len(got.Rows) != 0 {
+		t.Fatalf("custom framing: %#v %v", got, err)
 	}
 }

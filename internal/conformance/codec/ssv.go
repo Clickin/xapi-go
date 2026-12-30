@@ -1,7 +1,6 @@
 package codec
 
 import (
-	"bytes"
 	"fmt"
 	"strings"
 	"unicode/utf8"
@@ -16,31 +15,17 @@ const (
 	xplatformSSVProfile       = "xplatform-ssv"
 )
 
-func decodeSSVText(b []byte) (string, error) {
+// SSVText matches the UTF-8 Reader supplied to the Java drivers. A header
+// cannot change how the Reader has already decoded the document.
+func SSVText(b []byte) string {
 	if utf8.Valid(b) {
-		return string(b), nil
+		return string(b)
 	}
-	end := bytes.IndexByte(b, 0x1e)
-	if end < 0 {
-		return "", fmt.Errorf("SSV input is not valid UTF-8")
-	}
-	header := string(b[:end])
-	codePage := strings.ToLower(strings.TrimPrefix(header, "SSV:"))
-	if codePage != "iso-8859-1" && codePage != "latin1" && codePage != "windows-1252" {
-		return "", fmt.Errorf("unsupported SSV code page %q", codePage)
-	}
-	runes := make([]rune, len(b))
-	for i, value := range b {
-		runes[i] = rune(value)
-	}
-	return string(runes), nil
+	return string([]rune(string(b)))
 }
 
 func ssvValue(b []byte, profile string, strict bool, unitSeparator, recordSeparator string) (protocol.Value, error) {
-	text, err := decodeSSVText(b)
-	if err != nil {
-		return protocol.Value{}, err
-	}
+	text := SSVText(b)
 	// Vendor setProperty ignores custom separators; always parse its defaults.
 	unitSeparator = defaultSSVUnitSeparator
 	recordSeparator = defaultSSVRecordSeparator
@@ -83,7 +68,7 @@ func ssvValue(b []byte, profile string, strict bool, unitSeparator, recordSepara
 			if variableRecord == "" {
 				continue
 			}
-			parameter, valid, err := parseSSVParameter(variableRecord, profile)
+			parameter, valid, err := ParseSSVParameter(variableRecord, profile)
 			if err != nil {
 				return protocol.Value{}, err
 			}
@@ -108,7 +93,7 @@ func splitSSVRecords(input, separator string) ([]string, string) {
 	}
 }
 
-func parseSSVParameter(record, profile string) (protocol.Parameter, bool, error) {
+func ParseSSVParameter(record, profile string) (protocol.Parameter, bool, error) {
 	header, value, hasValue := strings.Cut(record, "=")
 	name, dataType, _, err := parseSSVTypedName(header)
 	if err != nil || name == "" {
@@ -163,7 +148,7 @@ func parseSSVDataset(records []string, start int, profile string, strict bool, u
 			break
 		}
 		if strings.HasPrefix(record, "_Const_") {
-			constants, err := parseSSVConstants(record, profile, unitSeparator)
+			constants, err := ParseSSVConstants(record, profile, unitSeparator)
 			if err != nil {
 				return protocol.Dataset{}, i, err
 			}
@@ -171,7 +156,7 @@ func parseSSVDataset(records []string, start int, profile string, strict bool, u
 			continue
 		}
 		if strings.HasPrefix(record, "_RowType_") {
-			columns, err := parseSSVColumns(record, unitSeparator)
+			columns, err := ParseSSVColumns(record, unitSeparator)
 			if err != nil {
 				return protocol.Dataset{}, i, err
 			}
@@ -215,7 +200,7 @@ func parseSSVDataset(records []string, start int, profile string, strict bool, u
 	return dataset, i, nil
 }
 
-func parseSSVConstants(record, profile, unitSeparator string) ([]protocol.ConstColumn, error) {
+func ParseSSVConstants(record, profile, unitSeparator string) ([]protocol.ConstColumn, error) {
 	fields := strings.Split(record, unitSeparator)
 	if fields[0] != "_Const_" {
 		return nil, fmt.Errorf("invalid SSV constant header")
@@ -241,7 +226,7 @@ func parseSSVConstants(record, profile, unitSeparator string) ([]protocol.ConstC
 	return constants, nil
 }
 
-func parseSSVColumns(record, unitSeparator string) ([]protocol.Column, error) {
+func ParseSSVColumns(record, unitSeparator string) ([]protocol.Column, error) {
 	fields := strings.Split(record, unitSeparator)
 	if fields[0] != "_RowType_" {
 		return nil, fmt.Errorf("invalid SSV column header")
@@ -307,7 +292,7 @@ func parseSSVRow(record string, columns []protocol.Column, profile string, stric
 			row.Values[column.ID] = protocol.Cell{State: "missing"}
 			continue
 		}
-		row.Values[column.ID] = ssvTypedCell(parsedSSVCell(fields[i+1], profile), column.Type, profile, false)
+		row.Values[column.ID] = SSVRowCell(fields[i+1], column.Type, profile, row.Type == "O")
 	}
 	return row, true, nil
 }
@@ -368,7 +353,7 @@ func encodeSSV(value protocol.Value, profile string) ([]byte, error) {
 	writeRecord("SSV:UTF-8")
 
 	for _, parameter := range value.Parameters {
-		record, err := encodeSSVParameter(parameter, profile, unitSeparator, recordSeparator)
+		record, err := EncodeSSVParameter(parameter, profile, unitSeparator, recordSeparator)
 		if err != nil {
 			return nil, err
 		}
@@ -382,7 +367,7 @@ func encodeSSV(value protocol.Value, profile string) ([]byte, error) {
 		if len(dataset.ConstColumns) > 0 {
 			fields := []string{"_Const_"}
 			for _, column := range dataset.ConstColumns {
-				field, err := encodeSSVConstant(column, profile, unitSeparator, recordSeparator)
+				field, err := EncodeSSVConstant(column, profile, unitSeparator, recordSeparator)
 				if err != nil {
 					return nil, err
 				}
@@ -395,7 +380,7 @@ func encodeSSV(value protocol.Value, profile string) ([]byte, error) {
 		}
 		columnFields := []string{"_RowType_"}
 		for _, column := range dataset.Columns {
-			field, err := encodeSSVColumn(column, unitSeparator, recordSeparator)
+			field, err := EncodeSSVColumn(column, unitSeparator, recordSeparator)
 			if err != nil {
 				return nil, err
 			}
@@ -428,7 +413,7 @@ func encodeSSV(value protocol.Value, profile string) ([]byte, error) {
 	return []byte(out.String()), nil
 }
 
-func encodeSSVParameter(parameter protocol.Parameter, profile, unitSeparator, recordSeparator string) (string, error) {
+func EncodeSSVParameter(parameter protocol.Parameter, profile, unitSeparator, recordSeparator string) (string, error) {
 	if err := validateSSVToken(parameter.ID, unitSeparator, recordSeparator); err != nil {
 		return "", fmt.Errorf("parameter id: %w", err)
 	}
@@ -441,14 +426,14 @@ func encodeSSVParameter(parameter protocol.Parameter, profile, unitSeparator, re
 		// The drivers write a null BLOB variable as an empty value.
 		cell = protocol.Cell{State: "empty"}
 	}
-	encoded, err := encodeSSVTypedCell(parameter.Type, cell, profile, unitSeparator, recordSeparator)
+	encoded, err := EncodeSSVTypedCell(parameter.Type, cell, profile, unitSeparator, recordSeparator)
 	if err != nil {
 		return "", err
 	}
 	return header + "=" + encoded, nil
 }
 
-func encodeSSVConstant(column protocol.ConstColumn, profile, unitSeparator, recordSeparator string) (string, error) {
+func EncodeSSVConstant(column protocol.ConstColumn, profile, unitSeparator, recordSeparator string) (string, error) {
 	if err := validateSSVToken(column.ID, unitSeparator, recordSeparator); err != nil {
 		return "", fmt.Errorf("constant column id: %w", err)
 	}
@@ -471,7 +456,7 @@ func encodeSSVConstant(column protocol.ConstColumn, profile, unitSeparator, reco
 	return field + "=" + encoded, nil
 }
 
-func encodeSSVColumn(column protocol.Column, unitSeparator, recordSeparator string) (string, error) {
+func EncodeSSVColumn(column protocol.Column, unitSeparator, recordSeparator string) (string, error) {
 	if err := validateSSVToken(column.ID, unitSeparator, recordSeparator); err != nil {
 		return "", fmt.Errorf("column id: %w", err)
 	}
@@ -502,7 +487,7 @@ func encodeSSVRow(row protocol.Row, columns []protocol.Column, profile, unitSepa
 			// A saved row keeps no BOOLEAN default.
 			dataType = "STRING"
 		}
-		encoded, err := encodeSSVTypedCell(dataType, cell, profile, unitSeparator, recordSeparator)
+		encoded, err := EncodeSSVTypedCell(dataType, cell, profile, unitSeparator, recordSeparator)
 		if err != nil {
 			return "", fmt.Errorf("column %q: %w", column.ID, err)
 		}
@@ -511,9 +496,9 @@ func encodeSSVRow(row protocol.Row, columns []protocol.Column, profile, unitSepa
 	return strings.Join(fields, unitSeparator), nil
 }
 
-// encodeSSVTypedCell writes an unset BOOLEAN as 0, as the drivers hold it as
+// EncodeSSVTypedCell writes an unset BOOLEAN as 0, as the drivers hold it as
 // false.
-func encodeSSVTypedCell(dataType string, cell protocol.Cell, profile, unitSeparator, recordSeparator string) (string, error) {
+func EncodeSSVTypedCell(dataType string, cell protocol.Cell, profile, unitSeparator, recordSeparator string) (string, error) {
 	if (cell.State == "null" || cell.State == "missing") && strings.EqualFold(defaultType(dataType), "BOOLEAN") {
 		return "0", nil
 	}
@@ -623,4 +608,14 @@ func defaultType(dataType string) string {
 		return "STRING"
 	}
 	return strings.ToUpper(dataType)
+}
+
+// SSVRowCell decodes a positional value. XPLATFORM reads live BLOBs as
+// text but decodes saved BLOBs as base64.
+func SSVRowCell(value, typ, profile string, original bool) protocol.Cell {
+	cell := parsedSSVCell(value, profile)
+	if original && isBlobType(typ) {
+		return normalizeXMLCell(cell, typ)
+	}
+	return ssvTypedCell(cell, typ, profile, false)
 }

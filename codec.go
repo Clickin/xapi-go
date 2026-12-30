@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"io"
 	"reflect"
+	"strings"
+	"unicode/utf8"
 )
 
 type Option func(*options)
@@ -107,6 +109,8 @@ func WithXMLVersionAttribute() Option {
 	return func(o *options) { o.xmlVersionAttr = "version" }
 }
 
+// WithSSVSeparators validates the requested separators. Like Java PlatformSsv,
+// both profiles always read and write US (0x1f) and RS (0x1e).
 func WithSSVSeparators(unit, record string) Option {
 	return func(o *options) {
 		o.ssvUnitSeparator = unit
@@ -155,6 +159,20 @@ func NewCodec(p Profile, os ...Option) (*Codec, error) {
 		}
 		if o.limits.MaxRows == 0 {
 			o.limits.MaxRows = defaultLimits.MaxRows
+		}
+	}
+	if p.ssv() {
+		if o.ssvUnitSeparator == "" {
+			o.ssvUnitSeparator = ssvUS
+		}
+		if o.ssvRecordSeparator == "" {
+			o.ssvRecordSeparator = ssvRS
+		}
+		if o.ssvUnitSeparator == o.ssvRecordSeparator || utf8.RuneCountInString(o.ssvUnitSeparator) != 1 || utf8.RuneCountInString(o.ssvRecordSeparator) != 1 {
+			return nil, fmt.Errorf("xapi: invalid SSV separators")
+		}
+		if o.ssvCodePage != "" && !strings.EqualFold(o.ssvCodePage, "UTF-8") {
+			return nil, fmt.Errorf("xapi: unsupported SSV code page %q", o.ssvCodePage)
 		}
 	}
 	if o.strict {

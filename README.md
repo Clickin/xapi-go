@@ -1,6 +1,6 @@
 # xapi-go
 
-XML codec profiles: XPLATFORM 4000/5000 and Nexacro 4000. The conformance adapter also advertises JSON 1.0, SSV, and PlatformBinary 5000 profiles.
+Go API는 XPLATFORM XML 4000/5000, Nexacro XML 4000, Nexacro JSON 1.0, 양쪽 제품의 SSV와 PlatformBinary 5000을 지원합니다.
 
 ```go
 type Response struct {
@@ -69,6 +69,26 @@ driver처럼 0으로 쓰입니다. Row는 driver의 saveType ALL과 같이 씁�
 (`xmlns="http://www.tobesoft.com/platform/dataset" ver="5000"`)입니다.
 `XPlatformXML4000`은 이전 root(`.../Dataset`, `ver="4000"`)를 명시적으로 쓸 때만
 사용합니다.
+
+### SSV와 PlatformBinary 5000
+
+Nexacro Java 2.0.7과 XPLATFORM Java 1.0의 UTF-8 입출력을 기준으로 합니다.
+Go 구조체를 인코딩할 때는 XML과 마찬가지로 saveType ALL을 사용합니다.
+삭제 행은 마지막에 쓰고, 갱신 행과 원본은 `MaxRows`에서 한 행으로 셉니다.
+`WithStrictMode()`에서도 날짜 보정과 원본 행 연결 규칙은 Java와 같습니다.
+예를 들어 DATE 값 `20260230`은 `20260302`로 바뀝니다.
+
+- SSV는 `SSV:UTF-8` 헤더를 쓰며 필드 구분자는 US(0x1F), 레코드 구분자는 RS(0x1E)입니다.
+  **호환성 변경**으로 `WithSSVSeparators`에 다른 문자를 지정해도 두 Java 드라이버처럼
+  표준 구분자만 사용합니다. `WithSSVCodePage`는 UTF-8만 지원합니다.
+- SSV에서 빈 문자열과 null은 다릅니다. Nexacro는 0x03, XPLATFORM은 0x02를
+  null로 읽습니다. XPLATFORM은 비어 있는 INT 필드를 0으로 읽습니다.
+- 두 제품의 SSV BLOB 파라미터와 XPLATFORM의 일반 BLOB 컬럼은 Base64 텍스트 자체의
+  바이트를 반환합니다. 예를 들어 `YWJj`는 4바이트입니다. Nexacro의 BLOB 컬럼은
+  이를 디코딩하여 3바이트 `abc`를 반환합니다.
+- SSV와 Binary는 PlatformZlib 서명(FF AD)을 감지해 압축을 풉니다.
+  압축 전후 크기 모두 `MaxDocumentBytes`로 제한하며 Binary는 최대 10 MiB입니다.
+  공개 Go 인코더는 압축하지 않은 데이터를 반환합니다.
 
 XML legacy 변형은 `WithXMLParameterValueAttribute()`와
 `WithXMLVersionAttribute()`로 명시적으로 출력할 수 있으며, decoder는 두 Parameter

@@ -302,6 +302,11 @@ func normalizeWireType(s string) string {
 func parseTag(s string) map[string]string {
 	m := map[string]string{}
 	for _, x := range strings.Split(s, ",") {
+		// Spaces after value= are part of the constant, including trailing ones.
+		if value, ok := strings.CutPrefix(strings.TrimLeft(x, " \t"), "value="); ok {
+			m["value"] = value
+			continue
+		}
 		p := strings.SplitN(strings.TrimSpace(x), "=", 2)
 		if len(p) == 2 {
 			m[p[0]] = p[1]

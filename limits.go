@@ -34,7 +34,7 @@ func (r *documentReader) Read(p []byte) (int, error) {
 		return 0, err
 	}
 	remaining := r.max - r.n
-	if int64(len(p)) > remaining+1 {
+	if int64(len(p)) > remaining {
 		p = p[:remaining+1]
 	}
 	n, err := r.r.Read(p)

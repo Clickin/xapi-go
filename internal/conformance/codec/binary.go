@@ -180,7 +180,7 @@ func readBinaryVariables(r *binaryReader, value *protocol.Value) error {
 			return err
 		}
 		state, lexical := binaryCell(v)
-		value.Parameters = append(value.Parameters, protocol.Parameter{ID: id, Type: binaryVariantType(tag), State: state, Lexical: lexical})
+		value.Parameters = append(value.Parameters, protocol.Parameter{ID: id, Type: BinaryVariantType(tag), State: state, Lexical: lexical})
 	}
 	if br.remaining() != 0 {
 		return fmt.Errorf("trailing bytes in PlatformBinary variable block")
@@ -256,7 +256,7 @@ func readBinaryDataset(r *binaryReader, value *protocol.Value) error {
 		}
 		state, lexical := binaryCell(v)
 		constantCells = append(constantCells, protocol.Cell{State: state, Lexical: lexical})
-		constants = append(constants, protocol.ConstColumn{ID: id, Type: binaryVariantType(tag), Index: i})
+		constants = append(constants, protocol.ConstColumn{ID: id, Type: BinaryVariantType(tag), Index: i})
 	}
 	if cr.remaining() != 0 {
 		return fmt.Errorf("trailing bytes in PlatformBinary constant block")
@@ -286,7 +286,7 @@ func readBinaryDataset(r *binaryReader, value *protocol.Value) error {
 		if err != nil {
 			return err
 		}
-		column := protocol.Column{ID: id, Type: binaryColumnType(columnType), Index: int(constantCount) + i}
+		column := protocol.Column{ID: id, Type: BinaryColumnType(columnType), Index: int(constantCount) + i}
 		if attr&0xf000 == 0x6000 {
 			sumLen, err := hr.u16()
 			if err != nil {
@@ -427,7 +427,7 @@ func readBinaryValue(r *binaryReader, tag uint16) (binaryWireValue, error) {
 }
 
 func binaryCell(v binaryWireValue) (string, string) {
-	return binaryCellForType(v, binaryVariantType(v.tag))
+	return binaryCellForType(v, BinaryVariantType(v.tag))
 }
 
 func binaryCellForType(v binaryWireValue, dataType string) (string, string) {
@@ -457,9 +457,9 @@ func binaryCellForType(v binaryWireValue, dataType string) (string, string) {
 		return "value", strconv.FormatInt(int64(x), 10)
 	case float64:
 		if v.tag == 41 {
-			return "value", formatBinaryEpoch(x, dataType)
+			return "value", FormatBinaryEpoch(x, dataType)
 		}
-		return "value", javaDouble(x)
+		return "value", JavaDouble(x)
 	default:
 		return "value", fmt.Sprint(x)
 	}
@@ -467,7 +467,7 @@ func binaryCellForType(v binaryWireValue, dataType string) (string, string) {
 
 // javaDouble formats like Java's Double.toString for values in [1e-3, 1e7),
 // which always keeps a fractional part.
-func javaDouble(x float64) string {
+func JavaDouble(x float64) string {
 	text := strconv.FormatFloat(x, 'g', -1, 64)
 	if !strings.ContainsAny(text, ".eEN") {
 		text += ".0"
@@ -475,7 +475,7 @@ func javaDouble(x float64) string {
 	return text
 }
 
-func binaryVariantType(tag uint16) string {
+func BinaryVariantType(tag uint16) string {
 	switch tag {
 	case 2:
 		return "BOOLEAN"
@@ -496,7 +496,7 @@ func binaryVariantType(tag uint16) string {
 	}
 }
 
-func binaryColumnType(code uint16) string {
+func BinaryColumnType(code uint16) string {
 	switch code {
 	case 1:
 		return "STRING"
@@ -550,13 +550,13 @@ func writeBinaryVariable(out *bytes.Buffer, p protocol.Parameter) error {
 	if err := writeBinaryShortString(out, p.ID); err != nil {
 		return err
 	}
-	cell := binaryPrimitiveNullAsZero(p.Type, protocol.Cell{State: p.State, Lexical: p.Lexical})
-	return writeBinaryTypedValue(out, defaultType(p.Type), cell)
+	cell := BinaryPrimitiveNullAsZero(p.Type, protocol.Cell{State: p.State, Lexical: p.Lexical})
+	return WriteBinaryTypedValue(out, defaultType(p.Type), cell)
 }
 
-// binaryPrimitiveNullAsZero writes a null of a primitive Java type as that
+// BinaryPrimitiveNullAsZero writes a null of a primitive Java type as that
 // type's zero; the object types stay null.
-func binaryPrimitiveNullAsZero(dataType string, cell protocol.Cell) protocol.Cell {
+func BinaryPrimitiveNullAsZero(dataType string, cell protocol.Cell) protocol.Cell {
 	if cell.State != "null" && cell.State != "missing" {
 		return cell
 	}
@@ -567,11 +567,11 @@ func binaryPrimitiveNullAsZero(dataType string, cell protocol.Cell) protocol.Cel
 	return cell
 }
 
-// binaryConstCell converts a constant value to the column type as the
+// BinaryConstCell converts a constant value to the column type as the
 // drivers do before writing it: an empty value converts like any other
 // lexical, so it becomes zero or null for the non-string types.
-func binaryConstCell(dataType string, cell protocol.Cell) protocol.Cell {
-	cell = binaryPrimitiveNullAsZero(dataType, cell)
+func BinaryConstCell(dataType string, cell protocol.Cell) protocol.Cell {
+	cell = BinaryPrimitiveNullAsZero(dataType, cell)
 	switch strings.ToUpper(defaultType(dataType)) {
 	case "STRING", "CHAR", "BLOB", "FILE", "UNDEFINED":
 		return cell
@@ -601,8 +601,8 @@ func writeBinaryDataset(out *bytes.Buffer, dataset protocol.Dataset) error {
 		}
 		// Constant values stay as given in the text formats; PlatformBinary
 		// writes them converted to the column type.
-		value := binaryConstCell(column.Type, column.Value)
-		if err := writeBinaryTypedValue(constantBlock, defaultType(column.Type), value); err != nil {
+		value := BinaryConstCell(column.Type, column.Value)
+		if err := WriteBinaryTypedValue(constantBlock, defaultType(column.Type), value); err != nil {
 			return err
 		}
 	}
@@ -616,7 +616,7 @@ func writeBinaryDataset(out *bytes.Buffer, dataset protocol.Dataset) error {
 		if err := writeBinaryShortString(header, column.ID); err != nil {
 			return err
 		}
-		writeU16(header, binaryColumnCode(defaultType(column.Type)))
+		writeU16(header, BinaryColumnCode(defaultType(column.Type)))
 		size, _ := strconv.Atoi(columnSize(column.Size, column.Type))
 		writeU16(header, uint16(size))
 		attr := uint16(1)
@@ -663,14 +663,14 @@ func writeBinaryRow(out *bytes.Buffer, dataset protocol.Dataset, row protocol.Ro
 	writeU16(body, binaryRowCode(row.Type))
 	writeU16(body, uint16(len(dataset.Columns)))
 	for _, column := range dataset.Columns {
-		if err := writeBinaryTypedValue(body, defaultType(column.Type), row.Values[column.ID]); err != nil {
+		if err := WriteBinaryTypedValue(body, defaultType(column.Type), row.Values[column.ID]); err != nil {
 			return err
 		}
 	}
 	if row.Type == "U" && row.OrgRow != nil {
 		writeU16(body, uint16(len(dataset.Columns)))
 		for _, column := range dataset.Columns {
-			if err := writeBinaryTypedValue(body, defaultType(column.Type), row.OrgRow.Values[column.ID]); err != nil {
+			if err := WriteBinaryTypedValue(body, defaultType(column.Type), row.OrgRow.Values[column.ID]); err != nil {
 				return err
 			}
 		}
@@ -682,7 +682,7 @@ func writeBinaryRow(out *bytes.Buffer, dataset protocol.Dataset, row protocol.Ro
 	return nil
 }
 
-func writeBinaryTypedValue(out *bytes.Buffer, dataType string, cell protocol.Cell) error {
+func WriteBinaryTypedValue(out *bytes.Buffer, dataType string, cell protocol.Cell) error {
 	if cell.State != "value" && cell.State != "empty" {
 		writeU16(out, 0)
 		return nil
@@ -737,7 +737,7 @@ func writeBinaryTypedValue(out *bytes.Buffer, dataType string, cell protocol.Cel
 	}
 }
 
-func binaryColumnCode(dataType string) uint16 {
+func BinaryColumnCode(dataType string) uint16 {
 	switch strings.ToUpper(dataType) {
 	case "STRING", "CHAR":
 		return 1
@@ -830,7 +830,7 @@ func parseLongYearDate(s, dataType string) (time.Time, bool) {
 
 // formatBinaryEpoch is the canonical lexical of a PlatformBinary date for the
 // type it is read as, in UTC.
-func formatBinaryEpoch(ms float64, dataType string) string {
+func FormatBinaryEpoch(ms float64, dataType string) string {
 	t := time.UnixMilli(int64(ms)).UTC()
 	switch strings.ToUpper(dataType) {
 	case "DATE":
