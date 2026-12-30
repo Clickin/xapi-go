@@ -14,9 +14,11 @@ import (
 // Unlike encoding/json.Decoder.Token, it can consume a JSON string one decoded
 // byte at a time and feed base64 directly into the destination accumulator.
 type jsonStream struct {
-	r   *bufio.Reader
-	n   int64
-	max int64
+	r     *bufio.Reader
+	n     int64
+	max   int64
+	chunk []byte
+	text  scalarBuffer
 }
 
 func newJSONStream(r io.Reader, max int64) *jsonStream {
@@ -95,9 +97,10 @@ func (s *jsonStream) readStringBytesMode(put func([]byte) error, validateUTF8 bo
 	if err := s.expect('"'); err != nil {
 		return err
 	}
-	// Keep scalar strings cheap; BLOBs receive larger chunks through the
-	// unchecked path while avoiding a large frame per ordinary JSON string.
-	chunk := make([]byte, chunkSize)
+	if cap(s.chunk) < chunkSize {
+		s.chunk = make([]byte, chunkSize)
+	}
+	chunk := s.chunk[:chunkSize]
 	used := 0
 	var utf8Pending []byte
 	flush := func() error {
@@ -184,17 +187,6 @@ func (s *jsonStream) readStringBytesMode(put func([]byte) error, validateUTF8 bo
 	}
 }
 
-func (s *jsonStream) readStringTo(put func(byte) error) error {
-	return s.readStringBytes(func(p []byte) error {
-		for _, c := range p {
-			if err := put(c); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-}
-
 func (s *jsonStream) readEscape() (rune, error) {
 	b, err := s.readByte()
 	if err != nil {
@@ -271,20 +263,18 @@ func (s *jsonStream) readHex4() (uint16, error) {
 }
 
 func (s *jsonStream) readString(max int64) (string, error) {
-	var b strings.Builder
-	var n int64
-	err := s.readStringTo(func(c byte) error {
-		n++
-		if max > 0 && n > max {
+	s.text.Reset()
+	err := s.readStringBytes(func(p []byte) error {
+		if int64(s.text.Len()+len(p)) > max {
 			return fmt.Errorf("xapi: scalar limit exceeded")
 		}
-		b.WriteByte(c)
+		s.text.Write(p)
 		return nil
 	})
 	if err != nil {
 		return "", err
 	}
-	return b.String(), nil
+	return s.text.String(), nil
 }
 
 type streamScalar struct {
@@ -319,7 +309,6 @@ func (s *jsonStream) scalar(max int64) (streamScalar, error) {
 		out, err := s.number(max)
 		return streamScalar{text: out}, err
 	}
-	var out strings.Builder
 	for i := 0; i < len(want); i++ {
 		b, err := s.readByte()
 		if err != nil {
@@ -332,12 +321,12 @@ func (s *jsonStream) scalar(max int64) (streamScalar, error) {
 	if want == "null" {
 		return streamScalar{null: true}, nil
 	}
-	out.WriteString(want)
-	return streamScalar{text: out.String()}, nil
+	return streamScalar{text: want}, nil
 }
 
 func (s *jsonStream) number(max int64) (string, error) {
-	var out strings.Builder
+	out := &s.text
+	out.Reset()
 	read := func() (byte, error) {
 		b, err := s.readByte()
 		if err == nil {
@@ -444,8 +433,7 @@ func (s *jsonStream) skipValue(depth, maxDepth int) error {
 	}
 	switch b {
 	case '"':
-		_, err = s.readString(0)
-		return err
+		return s.readStringBytes(func([]byte) error { return nil })
 	case '{':
 		if err = s.expect('{'); err != nil {
 			return err
@@ -458,7 +446,7 @@ func (s *jsonStream) skipValue(depth, maxDepth int) error {
 			return err
 		}
 		for {
-			if _, err = s.readString(0); err != nil {
+			if err = s.readStringBytes(func([]byte) error { return nil }); err != nil {
 				return err
 			}
 			if err = s.expect(':'); err != nil {
@@ -650,6 +638,12 @@ func applyStreamValue(dst reflect.Value, f field, v streamValue, o options) erro
 }
 
 func decodeJSONStreaming(r io.Reader, dst any, o options, s *schema) error {
+	if o.exactLimits && o.limits.MaxDocumentBytes == 0 {
+		return errDocumentLimit
+	}
+	if o.exactLimits && o.limits.MaxDepth == 0 {
+		return fmt.Errorf("xapi: JSON depth limit exceeded")
+	}
 	js := newJSONStream(r, o.limits.MaxDocumentBytes)
 	if err := js.expect('{'); err != nil {
 		return err
@@ -690,11 +684,6 @@ func decodeJSONStreaming(r io.Reader, dst any, o options, s *schema) error {
 			if err := js.skipValue(1, o.limits.MaxDepth); err != nil {
 				return err
 			}
-		}
-		if versionSeen {
-			// Keep the variable meaningful for strict/static analysis; a missing
-			// version remains compatible with existing legacy fixtures.
-			versionSeen = true
 		}
 	}
 	if err := js.skipSpace(); err != nil && err != io.EOF {
@@ -805,7 +794,7 @@ func decodeStreamDatasets(js *jsonStream, root reflect.Value, s *schema, o optio
 			return nil
 		}
 		count++
-		if o.limits.MaxDatasets > 0 && count > o.limits.MaxDatasets {
+		if limitCountExceeded(count, o.limits.MaxDatasets, o.exactLimits) {
 			return fmt.Errorf("xapi: dataset limit exceeded")
 		}
 		if err := decodeStreamDataset(js, root, s, o, seen); err != nil {
@@ -867,13 +856,13 @@ func decodeStreamDataset(js *jsonStream, root reflect.Value, s *schema, o option
 		case "Rows":
 			rowsSeen = true
 			if d != nil {
-				if err := decodeStreamRows(js, root, d, o, consts); err != nil {
+				if err := decodeStreamRows(js, root, d, o, consts, nil); err != nil {
 					return err
 				}
 			} else if len(s.datasets) == 1 {
 				d = &s.datasets[0]
 				rowsBeforeID = true
-				if err := decodeStreamRows(js, root, d, o, consts); err != nil {
+				if err := decodeStreamRows(js, root, d, o, consts, nil); err != nil {
 					return err
 				}
 			} else {
@@ -911,7 +900,7 @@ func decodeStreamDataset(js *jsonStream, root reflect.Value, s *schema, o option
 			return err
 		}
 		if len(pending) > 0 {
-			if err := appendStreamGenericRows(root, d, o, consts, pending); err != nil {
+			if err := decodeStreamRows(nil, root, d, o, consts, pending); err != nil {
 				return err
 			}
 		}
@@ -955,10 +944,7 @@ func applyStreamConstants(root reflect.Value, d *dataset, o options, consts map[
 }
 
 func applyStreamConstantsToRow(row reflect.Value, d *dataset, o options, consts map[string]streamValue) error {
-	for _, f := range d.fields {
-		if !f.constant {
-			continue
-		}
+	for _, f := range d.constants {
 		if value, ok := consts[f.name]; ok {
 			if err := applyStreamValue(row.FieldByIndex(f.index), f, value, o); err != nil {
 				return err
@@ -1009,7 +995,7 @@ func decodeStreamColumnInfo(js *jsonStream, consts map[string]streamValue, wireT
 				break
 			}
 			columnCount++
-			if o.limits.MaxColumns > 0 && columnCount > o.limits.MaxColumns {
+			if limitCountExceeded(columnCount, o.limits.MaxColumns, o.exactLimits) {
 				return fmt.Errorf("xapi: column limit exceeded")
 			}
 			if err := js.expect('{'); err != nil {
@@ -1071,153 +1057,149 @@ func decodeStreamColumnInfo(js *jsonStream, consts map[string]streamValue, wireT
 	}
 }
 
-func decodeStreamRows(js *jsonStream, root reflect.Value, d *dataset, o options, consts map[string]streamValue) error {
-	if err := js.expect('['); err != nil {
-		return err
+// Rows received before the dataset id are replayed through the same tracking logic.
+func decodeStreamRows(js *jsonStream, root reflect.Value, d *dataset, o options, consts map[string]streamValue, buffered []streamGenericRow) error {
+	if js != nil {
+		if err := js.expect('['); err != nil {
+			return err
+		}
 	}
 	target := root.FieldByIndex(d.index)
-	rowTracking := d.tracked || d.orgRowIndex != nil
-	var pending *reflect.Value
-	first := true
-	rowIndex := 0
-	for {
-		done, err := streamArrayNext(js, &first)
-		if err != nil {
-			return err
-		}
-		if done {
-			break
-		}
-		if o.limits.MaxRows > 0 && rowIndex >= o.limits.MaxRows {
-			return fmt.Errorf("xapi: row limit exceeded for %s", d.name)
-		}
-		rv, status, err := decodeStreamRow(js, d, o, consts, rowIndex)
-		if err != nil {
-			return err
-		}
-		if rowTracking && status == RowUpdate {
-			pending = &rv
-			rowIndex++
-			continue
-		}
-		if rowTracking && status == rowOriginal {
-			if pending == nil {
-				if o.strict {
-					return fmt.Errorf("xapi: original row without update in %s[%d]", d.name, rowIndex)
-				}
-				rowIndex++
-				continue
-			}
-			if d.tracked {
-				tr := reflect.New(target.Type().Elem()).Elem()
-				tr.FieldByName("Current").Set(*pending)
-				p := reflect.New(d.elem)
-				p.Elem().Set(rv)
-				tr.FieldByName("Original").Set(p)
-				tr.FieldByName("Type").SetUint(uint64(RowUpdate))
-				appendReflect(target, tr)
-			} else {
-				p := reflect.New(d.elem)
-				p.Elem().Set(rv)
-				pendingRow := *pending
-				pendingRow.FieldByIndex(d.orgRowIndex).Set(p)
-				appendReflect(target, pendingRow)
-			}
-			pending = nil
-			rowIndex++
-			continue
-		}
-		if rowTracking && pending != nil {
-			if o.strict {
-				return fmt.Errorf("xapi: update row missing original in %s[%d]", d.name, rowIndex)
-			}
-			if d.tracked {
-				tr := reflect.New(target.Type().Elem()).Elem()
-				tr.FieldByName("Current").Set(*pending)
-				tr.FieldByName("Type").SetUint(uint64(RowUpdate))
-				appendReflect(target, tr)
-			} else {
-				appendReflect(target, *pending)
-			}
-			pending = nil
-		}
-		if rowTracking {
-			if status != rowOriginal {
-				if d.tracked {
-					tr := reflect.New(target.Type().Elem()).Elem()
-					tr.FieldByName("Current").Set(rv)
-					tr.FieldByName("Type").SetUint(uint64(status))
-					appendReflect(target, tr)
-				} else {
-					appendReflect(target, rv)
-				}
-			}
-		} else if status != RowNormal && d.rowTypeIndex == nil {
-			if o.strict {
-				return fmt.Errorf("xapi: row status %s requires Tracked dataset", d.name)
-			}
-		} else {
-			appendReflect(target, rv)
-		}
-		rowIndex++
-	}
-	if pending != nil {
-		if o.strict {
-			return fmt.Errorf("xapi: update row missing original in %s", d.name)
-		}
-		if d.tracked {
-			tr := reflect.New(target.Type().Elem()).Elem()
-			tr.FieldByName("Current").Set(*pending)
-			tr.FieldByName("Type").SetUint(uint64(RowUpdate))
-			appendReflect(target, tr)
-		} else {
-			appendReflect(target, *pending)
-		}
-	}
-	return nil
-}
-
-func decodeStreamRow(js *jsonStream, d *dataset, o options, consts map[string]streamValue, ri int) (reflect.Value, RowType, error) {
-	if err := js.expect('{'); err != nil {
-		return reflect.Value{}, 0, err
-	}
-	rv := reflect.New(d.elem).Elem()
-	for _, f := range d.fields {
-		if f.constant {
-			if v, ok := consts[f.name]; ok {
-				if err := applyStreamValue(rv.FieldByIndex(f.index), f, v, o); err != nil {
-					return rv, 0, err
-				}
-			}
-		}
-	}
-	status := RowNormal
+	tracking := d.tracked || d.orgRowIndex != nil
 	var seenFields []uint64
 	if o.duplicates {
 		seenFields = make([]uint64, (len(d.fields)+63)/64)
 	}
+	var pending reflect.Value
+	rv := reflect.New(d.elem).Elem()
+	var tracked reflect.Value
+	if d.tracked {
+		tracked = reflect.New(target.Type().Elem()).Elem()
+	}
+	emit := func(current reflect.Value, status RowType, original reflect.Value) {
+		if d.tracked {
+			tracked.SetZero()
+			tracked.Field(0).SetUint(uint64(status))
+			tracked.Field(1).Set(current)
+			if original.IsValid() {
+				tracked.FieldByName("Original").Set(original.Addr())
+			}
+			appendReflect(target, tracked)
+		} else {
+			if original.IsValid() {
+				current.FieldByIndex(d.orgRowIndex).Set(original.Addr())
+			}
+			appendReflect(target, current)
+		}
+	}
+	first := true
+	for ri := 0; ; ri++ {
+		if js != nil {
+			done, err := streamArrayNext(js, &first)
+			if err != nil {
+				return err
+			}
+			if done {
+				break
+			}
+		} else if ri == len(buffered) {
+			break
+		}
+		if limitCountExceeded(ri+1, o.limits.MaxRows, o.exactLimits) {
+			return fmt.Errorf("xapi: row limit exceeded for %s", d.name)
+		}
+		rv.SetZero()
+		if err := applyStreamConstantsToRow(rv, d, o, consts); err != nil {
+			return err
+		}
+		var status RowType
+		if js != nil {
+			var err error
+			status, err = decodeStreamRow(js, d, o, rv, ri, seenFields)
+			if err != nil {
+				return err
+			}
+		} else {
+			status = buffered[ri].status
+			if err := applyBufferedRow(rv, d, o, buffered[ri], ri); err != nil {
+				return err
+			}
+		}
+		if d.rowTypeIndex != nil {
+			rv.FieldByIndex(d.rowTypeIndex).SetUint(uint64(status))
+		}
+		if !tracking {
+			if status == RowNormal || d.rowTypeIndex != nil {
+				appendReflect(target, rv)
+			} else if o.strict {
+				return fmt.Errorf("xapi: row status %s requires Tracked dataset", d.name)
+			}
+			continue
+		}
+		if status == rowOriginal {
+			if !pending.IsValid() {
+				if o.strict {
+					return fmt.Errorf("xapi: original row without update in %s[%d]", d.name, ri)
+				}
+				continue
+			}
+			emit(pending, RowUpdate, rv)
+			// Only the original row escapes through a pointer.
+			rv = pending
+			pending = reflect.Value{}
+			continue
+		}
+		if pending.IsValid() {
+			if o.strict {
+				return fmt.Errorf("xapi: update row missing original in %s[%d]", d.name, ri)
+			}
+			emit(pending, RowUpdate, reflect.Value{})
+			pending = reflect.Value{}
+		}
+		if status == RowUpdate {
+			pending = rv
+			rv = reflect.New(d.elem).Elem()
+		} else {
+			emit(rv, status, reflect.Value{})
+		}
+	}
+	if pending.IsValid() {
+		if o.strict {
+			return fmt.Errorf("xapi: update row missing original in %s", d.name)
+		}
+		emit(pending, RowUpdate, reflect.Value{})
+	}
+	return nil
+}
+
+func decodeStreamRow(js *jsonStream, d *dataset, o options, rv reflect.Value, ri int, seenFields []uint64) (RowType, error) {
+	if err := js.expect('{'); err != nil {
+		return 0, err
+	}
+	status := RowNormal
+	clear(seenFields)
 	var seenUnknown []string
 	seenRowType := false
 	first := true
 	for {
 		key, done, err := streamObjectKey(js, &first, o.limits.MaxScalarBytes)
 		if err != nil {
-			return rv, 0, err
+			return 0, err
 		}
 		if done {
 			break
 		}
 		if key == "_RowType_" {
 			if seenRowType && o.duplicates {
-				return rv, 0, &PathError{Path: fmt.Sprintf("%s[%d].%s", d.name, ri, key), Err: fmt.Errorf("duplicate JSON key")}
+				return 0, &PathError{Path: fmt.Sprintf("%s[%d].%s", d.name, ri, key), Err: fmt.Errorf("duplicate JSON key")}
 			}
 			seenRowType = true
 			v, err := js.scalar(o.limits.MaxScalarBytes)
 			if err != nil || v.null || (o.strict && !validRowTypeJSON(v.text)) {
 				if err != nil {
-					return rv, 0, err
+					return 0, err
 				}
-				return rv, 0, fmt.Errorf("xapi: invalid row type %q", v.text)
+				return 0, fmt.Errorf("xapi: invalid row type %q", v.text)
 			}
 			status = parseRowType(v.text)
 			continue
@@ -1227,39 +1209,36 @@ func decodeStreamRow(js *jsonStream, d *dataset, o options, consts map[string]st
 			if o.duplicates {
 				word, bit := fieldIndex/64, uint(fieldIndex%64)
 				if seenFields[word]&(uint64(1)<<bit) != 0 {
-					return rv, 0, &PathError{Path: fmt.Sprintf("%s[%d].%s", d.name, ri, key), Err: fmt.Errorf("duplicate JSON key")}
+					return 0, &PathError{Path: fmt.Sprintf("%s[%d].%s", d.name, ri, key), Err: fmt.Errorf("duplicate JSON key")}
 				}
 				seenFields[word] |= uint64(1) << bit
 			}
 			f := d.fields[fieldIndex]
 			v, err := js.streamValue(&f, o)
 			if err != nil {
-				return rv, 0, err
+				return 0, err
 			}
 			if err := applyStreamValue(rv.FieldByIndex(f.index), f, v, o); err != nil {
-				return rv, 0, &PathError{Path: fmt.Sprintf("%s[%d].%s", d.name, ri, key), Err: err}
+				return 0, &PathError{Path: fmt.Sprintf("%s[%d].%s", d.name, ri, key), Err: err}
 			}
 			continue
 		}
 		if o.duplicates {
 			for _, prior := range seenUnknown {
 				if prior == key {
-					return rv, 0, &PathError{Path: fmt.Sprintf("%s[%d].%s", d.name, ri, key), Err: fmt.Errorf("duplicate JSON key")}
+					return 0, &PathError{Path: fmt.Sprintf("%s[%d].%s", d.name, ri, key), Err: fmt.Errorf("duplicate JSON key")}
 				}
 			}
 			seenUnknown = append(seenUnknown, key)
 		}
 		if o.unknown == ErrorUnknownColumns {
-			return rv, 0, &PathError{Path: fmt.Sprintf("%s[%d].%s", d.name, ri, key), Err: fmt.Errorf("unknown column")}
+			return 0, &PathError{Path: fmt.Sprintf("%s[%d].%s", d.name, ri, key), Err: fmt.Errorf("unknown column")}
 		}
 		if err := js.skipValue(1, o.limits.MaxDepth); err != nil {
-			return rv, 0, err
+			return 0, err
 		}
 	}
-	if d.rowTypeIndex != nil {
-		rv.FieldByIndex(d.rowTypeIndex).SetUint(uint64(status))
-	}
-	return rv, status, nil
+	return status, nil
 }
 
 func readStreamGenericRows(js *jsonStream, o options) ([]streamGenericRow, error) {
@@ -1276,7 +1255,7 @@ func readStreamGenericRows(js *jsonStream, o options) ([]streamGenericRow, error
 		if done {
 			return rows, nil
 		}
-		if o.limits.MaxRows > 0 && ri >= o.limits.MaxRows {
+		if limitCountExceeded(ri+1, o.limits.MaxRows, o.exactLimits) {
 			return nil, fmt.Errorf("xapi: row limit exceeded")
 		}
 		if err := js.expect('{'); err != nil {
@@ -1318,111 +1297,18 @@ func readStreamGenericRows(js *jsonStream, o options) ([]streamGenericRow, error
 	}
 }
 
-func appendStreamGenericRows(root reflect.Value, d *dataset, o options, consts map[string]streamValue, rows []streamGenericRow) error {
-	target := root.FieldByIndex(d.index)
-	rowTracking := d.tracked || d.orgRowIndex != nil
-	var pending *reflect.Value
-	for ri, generic := range rows {
-		rv := reflect.New(d.elem).Elem()
-		for _, f := range d.fields {
-			if f.constant {
-				if v, ok := consts[f.name]; ok {
-					if err := applyStreamValue(rv.FieldByIndex(f.index), f, v, o); err != nil {
-						return err
-					}
-				}
+func applyBufferedRow(rv reflect.Value, d *dataset, o options, generic streamGenericRow, ri int) error {
+	for key, v := range generic.values {
+		fieldIndex, ok := d.lookup[key]
+		if !ok {
+			if o.unknown == ErrorUnknownColumns {
+				return &PathError{Path: fmt.Sprintf("%s[%d].%s", d.name, ri, key), Err: fmt.Errorf("unknown column")}
 			}
-		}
-		for key, v := range generic.values {
-			fieldIndex, ok := d.lookup[key]
-			if !ok {
-				if o.unknown == ErrorUnknownColumns {
-					return &PathError{Path: fmt.Sprintf("%s[%d].%s", d.name, ri, key), Err: fmt.Errorf("unknown column")}
-				}
-				continue
-			}
-			f := d.fields[fieldIndex]
-			if err := applyStreamValue(rv.FieldByIndex(f.index), f, v, o); err != nil {
-				return &PathError{Path: fmt.Sprintf("%s[%d].%s", d.name, ri, key), Err: err}
-			}
-		}
-		if d.rowTypeIndex != nil {
-			rv.FieldByIndex(d.rowTypeIndex).SetUint(uint64(generic.status))
-		}
-		if rowTracking && generic.status == RowUpdate {
-			pending = &rv
 			continue
 		}
-		if rowTracking && generic.status == rowOriginal {
-			if pending == nil {
-				if o.strict {
-					return fmt.Errorf("xapi: original row without update in %s[%d]", d.name, ri)
-				}
-				continue
-			}
-			if d.tracked {
-				tr := reflect.New(target.Type().Elem()).Elem()
-				tr.FieldByName("Current").Set(*pending)
-				p := reflect.New(d.elem)
-				p.Elem().Set(rv)
-				tr.FieldByName("Original").Set(p)
-				tr.FieldByName("Type").SetUint(uint64(RowUpdate))
-				appendReflect(target, tr)
-			} else {
-				p := reflect.New(d.elem)
-				p.Elem().Set(rv)
-				current := *pending
-				current.FieldByIndex(d.orgRowIndex).Set(p)
-				appendReflect(target, current)
-			}
-			pending = nil
-			continue
-		}
-		if rowTracking && pending != nil {
-			if o.strict {
-				return fmt.Errorf("xapi: update row missing original in %s[%d]", d.name, ri)
-			}
-			if d.tracked {
-				tr := reflect.New(target.Type().Elem()).Elem()
-				tr.FieldByName("Current").Set(*pending)
-				tr.FieldByName("Type").SetUint(uint64(RowUpdate))
-				appendReflect(target, tr)
-			} else {
-				appendReflect(target, *pending)
-			}
-			pending = nil
-		}
-		if rowTracking {
-			if generic.status == rowOriginal {
-				continue
-			}
-			if d.tracked {
-				tr := reflect.New(target.Type().Elem()).Elem()
-				tr.FieldByName("Current").Set(rv)
-				tr.FieldByName("Type").SetUint(uint64(generic.status))
-				appendReflect(target, tr)
-			} else {
-				appendReflect(target, rv)
-			}
-		} else if generic.status != RowNormal && d.rowTypeIndex == nil {
-			if o.strict {
-				return fmt.Errorf("xapi: row status %s requires Tracked dataset", d.name)
-			}
-		} else {
-			appendReflect(target, rv)
-		}
-	}
-	if pending != nil {
-		if o.strict {
-			return fmt.Errorf("xapi: update row missing original in %s", d.name)
-		}
-		if d.tracked {
-			tr := reflect.New(target.Type().Elem()).Elem()
-			tr.FieldByName("Current").Set(*pending)
-			tr.FieldByName("Type").SetUint(uint64(RowUpdate))
-			appendReflect(target, tr)
-		} else {
-			appendReflect(target, *pending)
+		f := d.fields[fieldIndex]
+		if err := applyStreamValue(rv.FieldByIndex(f.index), f, v, o); err != nil {
+			return &PathError{Path: fmt.Sprintf("%s[%d].%s", d.name, ri, key), Err: err}
 		}
 	}
 	return nil

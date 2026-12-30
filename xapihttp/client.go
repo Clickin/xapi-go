@@ -52,7 +52,7 @@ func (c Client) Do(ctx context.Context, method, url string, src, dst any, profil
 	if ct := resp.Header.Get("Content-Type"); ct != "" {
 		if rp, e := xapi.ProfileFromContentType(ct); e != nil {
 			return e
-		} else if (rp == xapi.NexacroJSON10) != (profile == xapi.NexacroJSON10) {
+		} else if xapi.ContentType(rp) != xapi.ContentType(profile) {
 			return fmt.Errorf("xapihttp: response profile %s does not match requested %s", rp, profile)
 		}
 	}

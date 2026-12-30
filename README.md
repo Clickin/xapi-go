@@ -38,6 +38,26 @@ if err := codec.Decode(r, &response); err != nil {
 }
 ```
 
+XML 응답을 한 행씩 처리하려면 `ReadXMLRows`를 사용합니다. 위의 `Response`처럼
+태그로 매핑한 파라미터는 읽는 순서대로 채우고, 데이터셋 슬라이스에는 행을 추가하지 않습니다.
+
+```go
+codec, err := xapi.NewCodec(xapi.NexacroXML4000)
+if err != nil {
+    return err
+}
+var response Response
+err = codec.ReadXMLRows(r, &response, func(dataset string, row any) error {
+    return writeUser(row.(*User)) // 이 예제의 데이터셋은 users 하나입니다.
+})
+```
+
+콜백의 행 포인터는 다음 행에서 재사용하므로 보관하려면 값을 복사하세요.
+여러 데이터셋은 `dataset`으로 구분하며, `[]xapi.Tracked[User]`의 경우
+`*xapi.Tracked[User]`를 받습니다. 콜백에서 오류를 반환하면 즉시 중단됩니다.
+마지막 행 이후에도 XML 검증이 실패할 수 있으므로 HTTP 응답을 한 번에 보내야 한다면
+버퍼에 쓴 뒤 반환 오류와 업무 오류 코드를 확인하세요.
+
 XML encoder는 원본 XPLATFORM/Nexacro driver와 같은 byte를 씁니다. UTF-8
 선언, tab 들여쓰기, driver escape(XPLATFORM은 공백과 제어 문자를 `&#N;`로 씀),
 type별 기본 `size`, BLOB의 `encrypt="base64"`를 따르고, 숫자·날짜 lexical은

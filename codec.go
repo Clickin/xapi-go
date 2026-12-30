@@ -182,7 +182,7 @@ func (c *Codec) Decode(r io.Reader, dst any) error {
 	if c.profile.binary() {
 		return decodeBinary(r, dst, c.opts, c.profile)
 	}
-	return decodeXML(r, dst, c.opts, c.profile)
+	return decodeXML(r, dst, c.opts, c.profile, nil)
 }
 func (c *Codec) Encode(w io.Writer, src any) error {
 	if w == nil {

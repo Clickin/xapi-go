@@ -5,6 +5,8 @@ import (
 	"encoding/base64"
 	"fmt"
 	"io"
+	"math/bits"
+	"strings"
 )
 
 // BlobSource lets callers encode a large BLOB without first copying it into a
@@ -19,7 +21,7 @@ type blobAccumulator struct {
 	data            []byte
 	max             int64
 	allowWhitespace bool
-	decode          []byte
+	padded          bool
 }
 
 func decodeBlobString(s string, max int64, allowWhitespace bool) ([]byte, error) {
@@ -28,14 +30,15 @@ func decodeBlobString(s string, max int64, allowWhitespace bool) ([]byte, error)
 	if err != nil {
 		return nil, err
 	}
-	if max > 0 && int64(base64.StdEncoding.DecodedLen(len(s))) > max {
+	// DecodedLen includes up to two bytes of padding.
+	if int64(base64.StdEncoding.DecodedLen(len(s)))-2 > max {
 		return nil, fmt.Errorf("blob exceeds limit")
 	}
 	b, e := base64.StdEncoding.DecodeString(s)
 	if e != nil {
 		return nil, e
 	}
-	if max > 0 && int64(len(b)) > max {
+	if int64(len(b)) > max {
 		return nil, fmt.Errorf("blob exceeds limit")
 	}
 	return b, nil
@@ -49,12 +52,12 @@ func normalizeBase64(s string, allowWhitespace bool) (string, error) {
 		if !allowWhitespace {
 			return "", fmt.Errorf("base64 whitespace is not allowed")
 		}
-		var b bytes.Buffer
+		var b strings.Builder
 		b.Grow(len(s))
 		b.WriteString(s[:i])
-		for _, c := range s[i:] {
-			if !isBase64Whitespace(byte(c)) {
-				b.WriteByte(byte(c))
+		for ; i < len(s); i++ {
+			if !isBase64Whitespace(s[i]) {
+				b.WriteByte(s[i])
 			}
 		}
 		return b.String(), nil
@@ -74,68 +77,47 @@ func (b *blobAccumulator) Write(p []byte) error {
 			}
 			continue
 		}
+		if b.padded {
+			return fmt.Errorf("base64 data after padding")
+		}
 		b.pending = append(b.pending, c)
 	}
 	n := len(b.pending) / 4 * 4
 	if n == 0 {
 		return nil
 	}
-	need := base64.StdEncoding.DecodedLen(n)
-	if cap(b.decode) < need {
-		b.decode = make([]byte, need)
-	}
-	out := b.decode[:need]
-	m, e := base64.StdEncoding.Decode(out, b.pending[:n])
-	if e != nil {
-		return e
-	}
-	if b.max > 0 && int64(len(b.data)+m) > b.max {
+	start := len(b.data)
+	end := start + base64.RawStdEncoding.DecodedLen(len(bytes.TrimRight(b.pending[:n], "=")))
+	if int64(end) > b.max {
 		return fmt.Errorf("blob exceeds limit")
 	}
-	b.appendDecoded(out[:m])
+	if end > cap(b.data) {
+		// Round up so incremental reads still grow geometrically.
+		size := min(uint64(1)<<bits.Len(uint(end-1)), uint64(b.max))
+		next := make([]byte, start, size)
+		copy(next, b.data)
+		b.data = next
+	}
+	m, err := base64.StdEncoding.Decode(b.data[start:end], b.pending[:n])
+	if err != nil {
+		return err
+	}
+	if int64(start+m) > b.max {
+		return fmt.Errorf("blob exceeds limit")
+	}
+	b.data = b.data[:start+m]
+	b.padded = b.pending[n-1] == '='
+	if b.padded && len(b.pending) > n {
+		return fmt.Errorf("base64 data after padding")
+	}
 	copy(b.pending, b.pending[n:])
 	b.pending = b.pending[:len(b.pending)-n]
 	return nil
 }
+
 func (b *blobAccumulator) Close() ([]byte, error) {
-	if len(b.pending) > 0 {
-		need := base64.StdEncoding.DecodedLen(len(b.pending))
-		if cap(b.decode) < need {
-			b.decode = make([]byte, need)
-		}
-		out := b.decode[:need]
-		m, e := base64.StdEncoding.Decode(out, b.pending)
-		if e != nil {
-			return nil, e
-		}
-		if b.max > 0 && int64(len(b.data)+m) > b.max {
-			return nil, fmt.Errorf("blob exceeds limit")
-		}
-		b.appendDecoded(out[:m])
-		b.pending = nil
+	if len(b.pending) != 0 {
+		return nil, base64.CorruptInputError(0)
 	}
 	return b.data, nil
-}
-
-func (b *blobAccumulator) appendDecoded(p []byte) {
-	if len(p) == 0 {
-		return
-	}
-	if cap(b.data)-len(b.data) < len(p) {
-		want := len(b.data) + len(p)
-		capn := cap(b.data) * 2
-		if capn < 32<<10 {
-			capn = 32 << 10
-		}
-		if capn < want {
-			capn = want
-		}
-		if b.max > 0 && int64(capn) > b.max {
-			capn = int(b.max)
-		}
-		next := make([]byte, len(b.data), capn)
-		copy(next, b.data)
-		b.data = next
-	}
-	b.data = append(b.data, p...)
 }

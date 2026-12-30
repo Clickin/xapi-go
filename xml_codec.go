@@ -10,7 +10,24 @@ import (
 	"github.com/go-xml-experiment/xml/xmltext"
 )
 
-func decodeXML(r io.Reader, dst any, o options, p Profile) error {
+// ReadXMLRows decodes parameters into dst and calls visit for each mapped
+// row without appending to the dataset slices. row points to the slice element
+// type (including Tracked when used) and is valid only during the call.
+// Returning an error stops decoding. Later XML errors can follow earlier visits.
+func (c *Codec) ReadXMLRows(r io.Reader, dst any, visit func(dataset string, row any) error) error {
+	if c.profile.json() || c.profile.ssv() || c.profile.binary() {
+		return fmt.Errorf("xapi: ReadXMLRows requires an XML profile")
+	}
+	if r == nil || visit == nil {
+		return fmt.Errorf("xapi: ReadXMLRows requires a reader and visitor")
+	}
+	return decodeXML(r, dst, c.opts, c.profile, visit)
+}
+
+func decodeXML(r io.Reader, dst any, o options, p Profile, visit func(string, any) error) error {
+	if o.exactLimits && o.limits.MaxDocumentBytes == 0 {
+		return errDocumentLimit
+	}
 	opts := []xmltext.Options{xmltext.SplitText(true), xmltext.MaxTokenSize(0)}
 	if o.compatibility {
 		opts = append(opts, xmltext.Permissive(true))
@@ -36,14 +53,14 @@ func decodeXML(r io.Reader, dst any, o options, p Profile) error {
 	seenDatasets := map[string]bool{}
 	datasetCount, rowCount := 0, 0
 	wireColumnCount := 0
-	var row reflect.Value
+	var row, entry, targetRows reflect.Value
 	var original reflect.Value
 	rowType := RowNormal
 	readingOriginal := false
 	var col string
-	var text strings.Builder
+	var text scalarBuffer
 	constValues := map[string]string{}
-	wireColumnIDs := map[string]bool{}
+	var wireColumnIDs map[string]string
 	constID, constValue := "", ""
 	legacyStrict := false
 	depth := 0
@@ -64,21 +81,28 @@ func decodeXML(r io.Reader, dst any, o options, p Profile) error {
 		}
 		switch t.Kind() {
 		case xmltext.StartElement:
+			q := xmlStartTag{Name: t.Name()}
 			attrBuf = attrBuf[:0]
+			attrs := map[xmltext.Name]bool{}
 			for it := t.Attrs(); it.Next(); {
-				attrBuf = append(attrBuf, xmltext.Attr{Name: it.Name(), Value: string(it.Value())})
-			}
-			q := xmlStartTag{Name: t.Name(), Attr: attrBuf}
-			attrs := map[string]bool{}
-			for _, a := range q.Attr {
-				key := a.Name.Space + "\x00" + a.Name.Local
-				if attrs[key] {
-					return fmt.Errorf("xapi: duplicate XML attribute %q", a.Name.Local)
+				name := it.Name()
+				if attrs[name] {
+					return fmt.Errorf("xapi: duplicate XML attribute %q", name.Local)
 				}
-				attrs[key] = true
+				attrs[name] = true
+				raw := it.Value()
+				var value string
+				if q.Name.Local == "Col" && name.Local == "id" {
+					value = wireColumnIDs[string(raw)]
+				}
+				if value == "" {
+					value = string(raw)
+				}
+				attrBuf = append(attrBuf, xmltext.Attr{Name: name, Value: value})
 			}
+			q.Attr = attrBuf
 			depth++
-			if o.limits.MaxDepth > 0 && depth > o.limits.MaxDepth {
+			if limitCountExceeded(depth, o.limits.MaxDepth, o.exactLimits) {
 				return fmt.Errorf("xapi: XML depth limit exceeded")
 			}
 			if o.strict && depth == 1 {
@@ -139,6 +163,9 @@ func decodeXML(r io.Reader, dst any, o options, p Profile) error {
 									return &PathError{Path: id, Err: e}
 								}
 							} else {
+								if limitBytesExceeded(int64(len(value)), o.limits.MaxScalarBytes, o.exactLimits) {
+									return fmt.Errorf("xapi: scalar limit exceeded")
+								}
 								text.WriteString(value)
 							}
 						}
@@ -146,7 +173,7 @@ func decodeXML(r io.Reader, dst any, o options, p Profile) error {
 				}
 			case "Dataset":
 				datasetCount++
-				if o.limits.MaxDatasets > 0 && datasetCount > o.limits.MaxDatasets {
+				if limitCountExceeded(datasetCount, o.limits.MaxDatasets, o.exactLimits) {
 					return fmt.Errorf("xapi: dataset limit exceeded")
 				}
 				id := attr(q, "id")
@@ -162,7 +189,9 @@ func decodeXML(r io.Reader, dst any, o options, p Profile) error {
 						}
 						cur = &s.datasets[i]
 						constValues = map[string]string{}
-						wireColumnIDs = map[string]bool{}
+						wireColumnIDs = map[string]string{}
+						targetRows = v.Elem().FieldByIndex(cur.index)
+						entry = reflect.New(targetRows.Type().Elem()).Elem()
 						wireColumnCount = 0
 						seenDatasets[id] = true
 					}
@@ -170,26 +199,31 @@ func decodeXML(r io.Reader, dst any, o options, p Profile) error {
 			case "Row":
 				if cur != nil {
 					rowCount++
-					if o.limits.MaxRows > 0 && rowCount > o.limits.MaxRows {
+					if limitCountExceeded(rowCount, o.limits.MaxRows, o.exactLimits) {
 						return fmt.Errorf("xapi: row limit exceeded")
 					}
-					row = reflect.New(cur.elem).Elem()
-					for _, f := range cur.fields {
-						if f.constant {
-							if value, ok := constValues[f.name]; ok {
-								var e error
-								if f.typ == "BLOB" {
-									var b []byte
-									b, e = decodeBlobString(value, o.limits.MaxBlobBytes, o.base64WS)
-									if e == nil {
-										e = assignBlobBytes(row.FieldByIndex(f.index), b)
-									}
-								} else {
-									e = assignWithOptions(row.FieldByIndex(f.index), value, f.typ, o.limits.MaxBlobBytes, o)
+					if row.IsValid() {
+						return fmt.Errorf("xapi: nested Row in %s", cur.name)
+					}
+					entry.SetZero()
+					row = entry
+					if cur.tracked {
+						row = entry.Field(1)
+					}
+					for _, f := range cur.constants {
+						if value, ok := constValues[f.name]; ok {
+							var e error
+							if f.typ == "BLOB" {
+								var b []byte
+								b, e = decodeBlobString(value, o.limits.MaxBlobBytes, o.base64WS)
+								if e == nil {
+									e = assignBlobBytes(row.FieldByIndex(f.index), b)
 								}
-								if e != nil {
-									return e
-								}
+							} else {
+								e = assignWithOptions(row.FieldByIndex(f.index), value, f.typ, o.limits.MaxBlobBytes, o)
+							}
+							if e != nil {
+								return e
 							}
 						}
 					}
@@ -218,7 +252,7 @@ func decodeXML(r io.Reader, dst any, o options, p Profile) error {
 			case "ConstColumn":
 				if cur != nil {
 					wireColumnCount++
-					if o.limits.MaxColumns > 0 && wireColumnCount > o.limits.MaxColumns {
+					if limitCountExceeded(wireColumnCount, o.limits.MaxColumns, o.exactLimits) {
 						return fmt.Errorf("xapi: column limit exceeded")
 					}
 					// Nexacro writes constant columns first; XPLATFORM writes
@@ -234,10 +268,10 @@ func decodeXML(r io.Reader, dst any, o options, p Profile) error {
 					if o.strict && !legacyStrict && strings.EqualFold(attr(q, "type"), "BLOB") && !validXMLBlobEncoding(q, o) {
 						return fmt.Errorf("xapi: BLOB encoding must be base64")
 					}
-					if wireColumnIDs[constID] && o.strict {
+					if _, exists := wireColumnIDs[constID]; exists && o.strict {
 						return fmt.Errorf("xapi: duplicate ColumnInfo column %q", constID)
 					}
-					wireColumnIDs[constID] = true
+					wireColumnIDs[constID] = constID
 					if e := validateXMLColumn(cur, attr(q, "id"), attr(q, "type"), o); e != nil {
 						return e
 					}
@@ -245,7 +279,7 @@ func decodeXML(r io.Reader, dst any, o options, p Profile) error {
 			case "Column":
 				if cur != nil {
 					wireColumnCount++
-					if o.limits.MaxColumns > 0 && wireColumnCount > o.limits.MaxColumns {
+					if limitCountExceeded(wireColumnCount, o.limits.MaxColumns, o.exactLimits) {
 						return fmt.Errorf("xapi: column limit exceeded")
 					}
 					columnID := attr(q, "id")
@@ -255,10 +289,10 @@ func decodeXML(r io.Reader, dst any, o options, p Profile) error {
 					if o.strict && !legacyStrict && strings.EqualFold(attr(q, "type"), "BLOB") && !validXMLBlobEncoding(q, o) {
 						return fmt.Errorf("xapi: BLOB encoding must be base64")
 					}
-					if wireColumnIDs[columnID] && o.strict {
+					if _, exists := wireColumnIDs[columnID]; exists && o.strict {
 						return fmt.Errorf("xapi: duplicate ColumnInfo column %q", columnID)
 					}
-					wireColumnIDs[columnID] = true
+					wireColumnIDs[columnID] = columnID
 					sawColumn = true
 					if e := validateXMLColumn(cur, attr(q, "id"), attr(q, "type"), o); e != nil {
 						return e
@@ -270,7 +304,7 @@ func decodeXML(r io.Reader, dst any, o options, p Profile) error {
 					if o.strict && col == "" {
 						return fmt.Errorf("xapi: Col id is required")
 					}
-					if !wireColumnIDs[col] {
+					if _, exists := wireColumnIDs[col]; !exists {
 						return fmt.Errorf("xapi: column %q not found in ColumnInfo of %s", col, cur.name)
 					}
 					text.Reset()
@@ -308,9 +342,13 @@ func decodeXML(r io.Reader, dst any, o options, p Profile) error {
 						return e
 					}
 				} else {
-					text.WriteString(decodeControlMarkers(string(q)))
+					if bytes.Contains(q, []byte("\xee\x80")) {
+						text.WriteString(decodeControlMarkers(string(q)))
+					} else {
+						text.Write(q)
+					}
 				}
-				if o.limits.MaxScalarBytes > 0 && int64(text.Len()) > o.limits.MaxScalarBytes {
+				if limitBytesExceeded(int64(text.Len()), o.limits.MaxScalarBytes, o.exactLimits) {
 					return fmt.Errorf("xapi: scalar limit exceeded")
 				}
 			}
@@ -386,6 +424,9 @@ func decodeXML(r io.Reader, dst any, o options, p Profile) error {
 				col = ""
 			case "Row":
 				if cur != nil {
+					if !row.IsValid() {
+						return fmt.Errorf("xapi: missing Row in %s", cur.name)
+					}
 					if cur.tracked {
 						if rowType == RowUpdate && !original.IsValid() && o.strict {
 							return fmt.Errorf("xapi: update row missing original in %s", cur.name)
@@ -400,23 +441,20 @@ func decodeXML(r io.Reader, dst any, o options, p Profile) error {
 						row.FieldByIndex(cur.rowTypeIndex).SetUint(uint64(rowType))
 					}
 					if !cur.tracked && cur.orgRowIndex != nil && original.IsValid() {
-						p := reflect.New(cur.elem)
-						p.Elem().Set(original)
-						row.FieldByIndex(cur.orgRowIndex).Set(p)
+						row.FieldByIndex(cur.orgRowIndex).Set(original.Addr())
 					}
-					target := v.Elem().FieldByIndex(cur.index)
 					if cur.tracked {
-						tracked := reflect.New(target.Type().Elem()).Elem()
-						tracked.FieldByName("Current").Set(row)
-						tracked.FieldByName("Type").SetUint(uint64(rowType))
+						entry.Field(0).SetUint(uint64(rowType))
 						if rowType == RowUpdate && original.IsValid() {
-							p := reflect.New(cur.elem)
-							p.Elem().Set(original)
-							tracked.FieldByName("Original").Set(p)
+							entry.FieldByName("Original").Set(original.Addr())
 						}
-						appendReflect(target, tracked)
+					}
+					if visit != nil {
+						if err := visit(cur.name, entry.Addr().Interface()); err != nil {
+							return err
+						}
 					} else {
-						appendReflect(target, row)
+						appendReflect(targetRows, entry)
 					}
 					row = reflect.Value{}
 				}
@@ -510,143 +548,98 @@ func validRowTypeXML(s string) bool {
 // changes only numeric references to private markers; escaped ampersands are
 // consequently left as the literal text "&#1;".
 type controlEntityReader struct {
-	r       io.Reader
-	buf     []byte
-	pending []byte
-	carry   []byte
-	done    bool
-	cdata   bool
+	r           io.Reader
+	raw         [8 * 1024]byte
+	buf, carry  []byte
+	done, cdata bool
 }
 
 func (r *controlEntityReader) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
 	for len(r.buf) == 0 && !r.done {
-		var b [32 * 1024]byte
-		n, e := r.r.Read(b[:])
-		if n > 0 {
-			r.buf = append(r.buf, transformStreaming(b[:n], &r.pending, &r.cdata, &r.carry)...)
+		k := copy(r.raw[:], r.carry)
+		n, err := r.r.Read(r.raw[k:])
+		if err != nil && err != io.EOF {
+			return 0, err
 		}
-		if e == io.EOF {
-			r.done = true
-			if len(r.carry) > 0 {
-				if r.cdata {
-					r.buf = append(r.buf, r.carry...)
-				} else {
-					r.buf = append(r.buf, transformControlChunk(r.carry, &r.pending, &r.cdata)...)
-				}
-				r.carry = nil
-			}
-			r.buf = append(r.buf, r.pending...)
-			r.pending = nil
-		}
-		if e != nil && e != io.EOF {
-			return 0, e
-		}
+		r.done = err == io.EOF
+		r.transform(r.raw[:k+n])
+	}
+	if len(r.buf) == 0 {
+		return 0, io.EOF
 	}
 	n := copy(p, r.buf)
 	r.buf = r.buf[n:]
-	if n == 0 {
-		return 0, io.EOF
-	}
 	return n, nil
 }
 
-func transformStreaming(in []byte, pending *[]byte, cdata *bool, carry *[]byte) []byte {
-	in = append(append([]byte(nil), (*carry)...), in...)
-	*carry = nil
-	out := make([]byte, 0, len(in))
+// Every replacement shrinks the input, so unread bytes can share the buffer.
+// Keep incomplete delimiters and references for the next read.
+func (r *controlEntityReader) transform(in []byte) {
+	const start, end = "<![CDATA[", "]]>"
+	out := in[:0]
 	for len(in) > 0 {
-		if *cdata {
-			i := bytes.Index(in, []byte("]]>"))
-			if i < 0 {
-				k := suffixPrefixLen(in, "]]>")
-				out = append(out, in[:len(in)-k]...)
-				*carry = append(*carry, in[len(in)-k:]...)
-				return out
-			}
-			out = append(out, in[:i+3]...)
-			*cdata = false
-			in = in[i+3:]
-			continue
+		marker := start
+		if r.cdata {
+			marker = end
 		}
-		if i := bytes.Index(in, []byte("<![CDATA[")); i >= 0 {
-			out = append(out, transformControlChunk(in[:i], pending, cdata)...)
-			out = append(out, in[i:i+9]...)
-			*cdata = true
-			in = in[i+9:]
-			continue
-		}
-		k := suffixPrefixLen(in, "<![CDATA[")
-		out = append(out, transformControlChunk(in[:len(in)-k], pending, cdata)...)
-		if k > 0 {
-			*carry = append(*carry, in[len(in)-k:]...)
-		}
-		return out
-	}
-	return out
-}
-
-func suffixPrefixLen(in []byte, marker string) int {
-	max := len(in)
-	if max >= len(marker) {
-		return 0
-	}
-	for n := max; n > 0; n-- {
-		if bytes.Equal(in[len(in)-n:], []byte(marker[:n])) {
-			return n
-		}
-	}
-	return 0
-}
-
-func transformControlChunk(in []byte, pending *[]byte, cdata *bool) []byte {
-	if *cdata {
-		i := bytes.Index(in, []byte("]]>"))
+		i := bytes.Index(in, []byte(marker))
+		n := i
 		if i < 0 {
-			return append([]byte(nil), in...)
-		}
-		out := append([]byte(nil), in[:i+3]...)
-		*cdata = false
-		return append(out, transformControlChunk(in[i+3:], pending, cdata)...)
-	}
-	if i := bytes.Index(in, []byte("<![CDATA[")); i >= 0 {
-		out := transformControlChunk(in[:i], pending, cdata)
-		out = append(out, in[i:i+9]...)
-		*cdata = true
-		return append(out, transformControlChunk(in[i+9:], pending, cdata)...)
-	}
-	out := make([]byte, 0, len(in))
-	emit := func() { out = append(out, (*pending)...); *pending = nil }
-	for _, b := range in {
-		if len(*pending) == 0 {
-			if b == '&' {
-				*pending = append(*pending, b)
-			} else {
-				out = append(out, b)
-			}
-			continue
-		}
-		*pending = append(*pending, b)
-		if len(*pending) == 2 && b != '#' {
-			emit()
-			continue
-		}
-		if len(*pending) <= 2 {
-			continue
-		}
-		if b == ';' {
-			if n, ok := parseControlRef((*pending)[2 : len(*pending)-1]); ok && n > 0 && n < 32 && n != 9 && n != 10 && n != 13 {
-				out = append(out, []byte(controlMarker(n))...)
-				*pending = nil
-				continue
+			n = len(in)
+			if !r.done {
+				for k := min(n, len(marker)-1); k > 0; k-- {
+					if bytes.Equal(in[n-k:], []byte(marker[:k])) {
+						n -= k
+						break
+					}
+				}
 			}
 		}
-		if len(*pending) < 16 && b != ';' {
-			continue
+		if !r.cdata {
+			for n > 0 {
+				j := bytes.IndexByte(in[:n], '&')
+				if j < 0 {
+					break
+				}
+				out = append(out, in[:j]...)
+				in = in[j:]
+				n -= j
+				if n == 1 || in[1] == '#' {
+					semi := bytes.IndexByte(in[:min(n, 16)], ';')
+					if semi < 0 && n < 16 && i < 0 && !r.done {
+						r.buf, r.carry = out, in
+						return
+					}
+					if semi >= 3 {
+						if v, ok := parseControlRef(in[2:semi]); ok && v > 0 && v < 32 && v != 9 && v != 10 && v != 13 {
+							out = append(out, controlMarker(v)...)
+							in = in[semi+1:]
+							n -= semi + 1
+							continue
+						}
+					}
+				}
+				out = append(out, '&')
+				in = in[1:]
+				n--
+			}
 		}
-		emit()
+		if i >= 0 {
+			n += len(marker)
+			r.cdata = !r.cdata
+		}
+		out = append(out, in[:n]...)
+		in = in[n:]
+		if i < 0 {
+			break
+		}
 	}
-	return out
+	r.buf, r.carry = out, in
 }
+
 func parseControlRef(s []byte) (int, bool) {
 	base := 10
 	if len(s) >= 2 && (s[0] == 'x' || s[0] == 'X') {
@@ -679,6 +672,9 @@ func parseControlRef(s []byte) (int, bool) {
 }
 func controlMarker(n int) string { return string(rune(0xE000 + n)) }
 func decodeControlMarkers(s string) string {
+	if !strings.Contains(s, "\xee\x80") {
+		return s
+	}
 	out := make([]rune, 0, len(s))
 	for _, r := range s {
 		if r >= 0xE001 && r <= 0xE01F {

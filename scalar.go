@@ -150,3 +150,23 @@ const (
 	maxIntegerLexical = 20 // "false", or a sign and at most 19 digits, or 20 digits
 	maxFloatLexical   = 24 // shortest %g: sign, 17 digits, point, e-308
 )
+
+// Pack short values into shared immutable string storage. Builder only appends,
+// so previously assigned strings stay valid across rows and buffer growth.
+type scalarBuffer struct {
+	strings.Builder
+	start int
+}
+
+func (s *scalarBuffer) Reset() {
+	const block = 4096
+	// Leave room for a short scalar without growing and copying a full block.
+	if s.Builder.Len() >= block-64 {
+		s.Builder.Reset()
+		s.Builder.Grow(block)
+	}
+	s.start = s.Builder.Len()
+}
+
+func (s *scalarBuffer) String() string { return s.Builder.String()[s.start:] }
+func (s *scalarBuffer) Len() int       { return s.Builder.Len() - s.start }

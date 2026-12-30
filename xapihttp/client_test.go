@@ -93,3 +93,17 @@ func TestClientClosesRequestPipeOnNon2xx(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 }
+
+func TestClientRejectsWrongResponseFormat(t *testing.T) {
+	hc := &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			return nil, err
+		}
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/plain"}}, Body: io.NopCloser(strings.NewReader(string(body)))}, nil
+	})}
+	err := (Client{HTTP: hc}).Do(context.Background(), http.MethodPost, "http://xapi.test", struct{}{}, &struct{}{}, xapi.NexacroXML4000)
+	if err == nil || !strings.Contains(err.Error(), "does not match") {
+		t.Fatalf("wrong response format: %v", err)
+	}
+}
