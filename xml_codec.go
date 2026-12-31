@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"io"
 	"reflect"
+	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/go-xml-experiment/xml/xmltext"
 )
@@ -28,16 +30,69 @@ func decodeXML(r io.Reader, dst any, o options, p Profile, visit func(string, an
 	if o.exactLimits && o.limits.MaxDocumentBytes == 0 {
 		return errDocumentLimit
 	}
-	opts := []xmltext.Options{xmltext.SplitText(true), xmltext.MaxTokenSize(0)}
+	r = &controlEntityReader{r: &documentReader{r: r, max: o.limits.MaxDocumentBytes}}
+	return decodeXMLInput(r, nil, dst, o, p, visit)
+}
+
+var xmlDecoders sync.Pool
+
+func decodeXMLInput(r io.Reader, data []byte, dst any, o options, p Profile, visit func(string, any) error) error {
+	dec, _ := xmlDecoders.Get().(*xmltext.Decoder)
+	if dec == nil {
+		dec = new(xmltext.Decoder)
+	}
+	if r == nil {
+		dec.ResetBytes(data, xmlOptions(o)...)
+	} else {
+		dec.Reset(r, xmlOptions(o)...)
+	}
+	err := decodeXMLTokens(dec, dst, o, p, visit)
+	// Drop failed and large documents. Detach input before returning to the pool.
+	if err == nil && dec.InputOffset() <= 32<<10 {
+		if r == nil {
+			dec.ResetBytes(nil)
+		} else {
+			dec.Reset(nil)
+		}
+		xmlDecoders.Put(dec)
+	}
+	return err
+}
+
+// Numeric references may need the XPLATFORM control-character extension.
+// The common space reference is valid XML and needs no transformation.
+func needsControlReader(b []byte) bool {
+	for {
+		i := bytes.Index(b, []byte("&#"))
+		if i < 0 {
+			return false
+		}
+		b = b[i+2:]
+		if !bytes.HasPrefix(b, []byte("32;")) {
+			return true
+		}
+		b = b[3:]
+	}
+}
+
+var (
+	xmlStrictOptions = []xmltext.Options{xmltext.SplitText(true), xmltext.MaxTokenSize(0)}
+	// The reference reader takes decoded text, ignoring the encoding label.
+	xmlDefaultOptions = append(xmlStrictOptions, xmltext.WithCharsetReader(func(_ string, r io.Reader) (io.Reader, error) { return r, nil }))
+	xmlCompatOptions  = append(xmlDefaultOptions, xmltext.Permissive(true))
+)
+
+func xmlOptions(o options) []xmltext.Options {
+	if o.strict {
+		return xmlStrictOptions
+	}
 	if o.compatibility {
-		opts = append(opts, xmltext.Permissive(true))
+		return xmlCompatOptions
 	}
-	if !o.strict {
-		// The reference reader takes already decoded text, so the declared
-		// encoding has no effect. Non-UTF-8 bytes still fail as invalid UTF-8.
-		opts = append(opts, xmltext.WithCharsetReader(func(_ string, r io.Reader) (io.Reader, error) { return r, nil }))
-	}
-	dec := xmltext.NewDecoder(&controlEntityReader{r: &documentReader{r: r, max: o.limits.MaxDocumentBytes}}, opts...)
+	return xmlDefaultOptions
+}
+
+func decodeXMLTokens(dec *xmltext.Decoder, dst any, o options, p Profile, visit func(string, any) error) error {
 	v := reflect.ValueOf(dst)
 	if v.Kind() != reflect.Pointer || v.Elem().Kind() != reflect.Struct {
 		return fmt.Errorf("xapi: destination must be pointer to struct")
@@ -58,9 +113,24 @@ func decodeXML(r io.Reader, dst any, o options, p Profile, visit func(string, an
 	rowType := RowNormal
 	readingOriginal := false
 	var col string
+	var active *field
 	var text scalarBuffer
+	// A short integer never needs space in the immutable DTO string blocks.
+	var digits [maxIntegerLexical]byte
+	var number []byte
 	constValues := map[string]string{}
-	var wireColumnIDs map[string]string
+	type columnBinding struct {
+		id    string
+		field *field
+	}
+	var columns map[string]columnBinding
+	bind := func(id string) {
+		b := columnBinding{id: id}
+		if i, ok := cur.lookup[id]; ok {
+			b.field = &cur.fields[i]
+		}
+		columns[id] = b
+	}
 	constID, constValue := "", ""
 	legacyStrict := false
 	depth := 0
@@ -70,7 +140,8 @@ func decodeXML(r io.Reader, dst any, o options, p Profile, visit func(string, an
 	valueFromAttr := false // the current scalar holds a Parameter's value attribute
 	var blob *blobAccumulator
 	var blobTarget reflect.Value
-	var attrBuf []xmltext.Attr
+	var attrsInline [4]xmltext.Attr
+	attrBuf := attrsInline[:0]
 	for {
 		t, e := dec.ReadToken()
 		if e == io.EOF {
@@ -83,17 +154,25 @@ func decodeXML(r io.Reader, dst any, o options, p Profile, visit func(string, an
 		case xmltext.StartElement:
 			q := xmlStartTag{Name: t.Name()}
 			attrBuf = attrBuf[:0]
+			var bound columnBinding
 			attrs := map[xmltext.Name]bool{}
 			for it := t.Attrs(); it.Next(); {
 				name := it.Name()
-				if attrs[name] {
-					return fmt.Errorf("xapi: duplicate XML attribute %q", name.Local)
+				// Row and Col normally have at most one attribute.
+				if len(attrBuf) > 0 {
+					if name == attrBuf[0].Name || attrs[name] {
+						return fmt.Errorf("xapi: duplicate XML attribute %q", name.Local)
+					}
+					attrs[name] = true
 				}
-				attrs[name] = true
 				raw := it.Value()
 				var value string
 				if q.Name.Local == "Col" && name.Local == "id" {
-					value = wireColumnIDs[string(raw)]
+					b := columns[string(raw)]
+					if len(attrBuf) == 0 {
+						bound = b
+					}
+					value = b.id
 				}
 				if value == "" {
 					value = string(raw)
@@ -144,9 +223,11 @@ func decodeXML(r io.Reader, dst any, o options, p Profile, visit func(string, an
 					return fmt.Errorf("xapi: Parameter id is required")
 				}
 				text.Reset()
+				number = nil
 				blob = nil
 				valueFromAttr = false
-				for _, f := range s.params {
+				for i := range s.params {
+					f := &s.params[i]
 					if f.name == id {
 						cur = nil
 						row = v.Elem()
@@ -187,9 +268,10 @@ func decodeXML(r io.Reader, dst any, o options, p Profile, visit func(string, an
 						if seenDatasets[id] && o.strict {
 							return fmt.Errorf("xapi: duplicate dataset %q", id)
 						}
+						active = nil
 						cur = &s.datasets[i]
 						constValues = map[string]string{}
-						wireColumnIDs = map[string]string{}
+						columns = map[string]columnBinding{}
 						targetRows = v.Elem().FieldByIndex(cur.index)
 						entry = reflect.New(targetRows.Type().Elem()).Elem()
 						wireColumnCount = 0
@@ -210,7 +292,8 @@ func decodeXML(r io.Reader, dst any, o options, p Profile, visit func(string, an
 					if cur.tracked {
 						row = entry.Field(1)
 					}
-					for _, f := range cur.constants {
+					for i := range cur.constants {
+						f := &cur.constants[i]
 						if value, ok := constValues[f.name]; ok {
 							var e error
 							if f.typ == "BLOB" {
@@ -268,11 +351,11 @@ func decodeXML(r io.Reader, dst any, o options, p Profile, visit func(string, an
 					if o.strict && !legacyStrict && strings.EqualFold(attr(q, "type"), "BLOB") && !validXMLBlobEncoding(q, o) {
 						return fmt.Errorf("xapi: BLOB encoding must be base64")
 					}
-					if _, exists := wireColumnIDs[constID]; exists && o.strict {
+					if _, exists := columns[constID]; exists && o.strict {
 						return fmt.Errorf("xapi: duplicate ColumnInfo column %q", constID)
 					}
-					wireColumnIDs[constID] = constID
-					if e := validateXMLColumn(cur, attr(q, "id"), attr(q, "type"), o); e != nil {
+					bind(constID)
+					if e := validateWireColumn(cur, constID, attr(q, "type"), o); e != nil {
 						return e
 					}
 				}
@@ -289,32 +372,42 @@ func decodeXML(r io.Reader, dst any, o options, p Profile, visit func(string, an
 					if o.strict && !legacyStrict && strings.EqualFold(attr(q, "type"), "BLOB") && !validXMLBlobEncoding(q, o) {
 						return fmt.Errorf("xapi: BLOB encoding must be base64")
 					}
-					if _, exists := wireColumnIDs[columnID]; exists && o.strict {
+					if _, exists := columns[columnID]; exists && o.strict {
 						return fmt.Errorf("xapi: duplicate ColumnInfo column %q", columnID)
 					}
-					wireColumnIDs[columnID] = columnID
+					bind(columnID)
 					sawColumn = true
-					if e := validateXMLColumn(cur, attr(q, "id"), attr(q, "type"), o); e != nil {
+					if e := validateWireColumn(cur, columnID, attr(q, "type"), o); e != nil {
 						return e
 					}
 				}
 			case "Col":
 				if cur != nil && row.IsValid() { // a Col outside any Row is ignored
-					col = attr(q, "id")
-					if o.strict && col == "" {
-						return fmt.Errorf("xapi: Col id is required")
-					}
-					if _, exists := wireColumnIDs[col]; !exists {
-						return fmt.Errorf("xapi: column %q not found in ColumnInfo of %s", col, cur.name)
+					col = bound.id
+					if col == "" {
+						col = attr(q, "id")
+						if o.strict && col == "" {
+							return fmt.Errorf("xapi: Col id is required")
+						}
+						var exists bool
+						bound, exists = columns[col]
+						if !exists {
+							return fmt.Errorf("xapi: column %q not found in ColumnInfo of %s", col, cur.name)
+						}
 					}
 					text.Reset()
 					blob = nil
 					valueFromAttr = false
-					if i, ok := cur.lookup[col]; ok && cur.fields[i].typ == "BLOB" {
+					active = bound.field
+					number = nil
+					if active != nil && active.plan.xmlDecodeInt {
+						number = digits[:0]
+					}
+					if active != nil && active.typ == "BLOB" {
 						blob = &blobAccumulator{max: o.limits.MaxBlobBytes, allowWhitespace: o.base64WS}
-						blobTarget = row.FieldByIndex(cur.fields[i].index)
+						blobTarget = row.FieldByIndex(active.index)
 						if readingOriginal {
-							blobTarget = original.FieldByIndex(cur.fields[i].index)
+							blobTarget = original.FieldByIndex(active.index)
 						}
 					}
 				}
@@ -341,14 +434,20 @@ func decodeXML(r io.Reader, dst any, o options, p Profile, visit func(string, an
 					if e := blob.Write(q); e != nil {
 						return e
 					}
+				} else if number != nil && len(q) <= cap(number)-len(number) && bytes.IndexByte(q, 0xee) < 0 {
+					number = append(number, q...)
 				} else {
+					if number != nil {
+						text.Write(number)
+						number = nil
+					}
 					if bytes.Contains(q, []byte("\xee\x80")) {
 						text.WriteString(decodeControlMarkers(string(q)))
 					} else {
 						text.Write(q)
 					}
 				}
-				if limitBytesExceeded(int64(text.Len()), o.limits.MaxScalarBytes, o.exactLimits) {
+				if limitBytesExceeded(int64(text.Len()+len(number)), o.limits.MaxScalarBytes, o.exactLimits) {
 					return fmt.Errorf("xapi: scalar limit exceeded")
 				}
 			}
@@ -382,7 +481,8 @@ func decodeXML(r io.Reader, dst any, o options, p Profile, visit func(string, an
 				}
 				if strings.HasPrefix(col, "@") {
 					id := strings.TrimPrefix(col, "@")
-					for _, f := range s.params {
+					for i := range s.params {
+						f := &s.params[i]
 						if f.name == id {
 							if e := assignWithOptions(v.Elem().FieldByIndex(f.index), text.String(), f.typ, o.limits.MaxBlobBytes, o); e != nil {
 								return &PathError{Path: id, Err: e}
@@ -405,20 +505,28 @@ func decodeXML(r io.Reader, dst any, o options, p Profile, visit func(string, an
 						col = ""
 						break
 					}
-					if i, ok := cur.lookup[col]; ok {
-						f := cur.fields[i]
+					if f := active; f != nil && f.name == col {
 						target := row
 						if readingOriginal {
 							target = original
 						}
-						if e := assignWithOptions(target.FieldByIndex(f.index), text.String(), f.typ, o.limits.MaxBlobBytes, o); e != nil {
+						dst := target.FieldByIndex(f.index)
+						var e error
+						if number != nil {
+							var n int64
+							n, e = strconv.ParseInt(string(number), 10, dst.Type().Bits())
+							if e == nil {
+								dst.SetInt(n)
+							}
+							number = nil
+						} else {
+							e = assignWithOptions(dst, text.String(), f.typ, o.limits.MaxBlobBytes, o)
+						}
+						if e != nil {
 							return &PathError{Path: cur.name + "." + col, Err: e}
 						}
-					}
-					if o.unknown == ErrorUnknownColumns {
-						if _, ok := cur.lookup[col]; !ok {
-							return &PathError{Path: cur.name + "." + col, Err: fmt.Errorf("unknown column")}
-						}
+					} else if o.unknown == ErrorUnknownColumns {
+						return &PathError{Path: cur.name + "." + col, Err: fmt.Errorf("unknown column")}
 					}
 				}
 				col = ""
@@ -454,6 +562,10 @@ func decodeXML(r io.Reader, dst any, o options, p Profile, visit func(string, an
 							return err
 						}
 					} else {
+						// Avoid reserving 64 rows for a single small business response.
+						if targetRows.Cap() == 0 && dec.InputOffset() <= 1024 {
+							targetRows.Grow(1)
+						}
 						appendReflect(targetRows, entry)
 					}
 					row = reflect.Value{}
@@ -506,10 +618,6 @@ func validXMLBlobEncoding(s xmlStartTag, _ options) bool {
 	}
 	return strings.EqualFold(encoding, "base64")
 }
-func validateXMLColumn(d *dataset, id, typ string, o options) error {
-	wire := map[string]string{id: typ}
-	return validateWireColumns(d, wire, o)
-}
 func rowTypeXML(t RowType) string {
 	switch t {
 	case RowInsert:
@@ -549,7 +657,7 @@ func validRowTypeXML(s string) bool {
 // consequently left as the literal text "&#1;".
 type controlEntityReader struct {
 	r           io.Reader
-	raw         [8 * 1024]byte
+	raw         [32]byte
 	buf, carry  []byte
 	done, cdata bool
 }
@@ -559,13 +667,29 @@ func (r *controlEntityReader) Read(p []byte) (int, error) {
 		return 0, nil
 	}
 	for len(r.buf) == 0 && !r.done {
-		k := copy(r.raw[:], r.carry)
-		n, err := r.r.Read(r.raw[k:])
+		// Transform directly in the decoder's read buffer. A short read
+		// still needs room for an incomplete reference or CDATA delimiter.
+		buf := p
+		if len(buf) < len(r.raw) {
+			buf = r.raw[:]
+		}
+		k := copy(buf, r.carry)
+		n, err := r.r.Read(buf[k:])
 		if err != nil && err != io.EOF {
 			return 0, err
 		}
 		r.done = err == io.EOF
-		r.transform(r.raw[:k+n])
+		r.transform(buf[:k+n])
+		if len(p) >= len(r.raw) {
+			// Reader must not retain p after returning.
+			k = copy(r.raw[:], r.carry)
+			r.carry = r.raw[:k]
+			n = len(r.buf)
+			r.buf = nil
+			if n > 0 {
+				return n, nil
+			}
+		}
 	}
 	if len(r.buf) == 0 {
 		return 0, io.EOF

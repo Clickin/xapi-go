@@ -77,7 +77,11 @@ func wireDocumentFromValue(src any, o options, p Profile) (wireDocument, error) 
 	}
 	for i := range s.datasets {
 		sd := &s.datasets[i]
-		wd := wireDataset{id: sd.name}
+		wd := wireDataset{
+			id:        sd.name,
+			columns:   make([]protocol.Column, 0, len(sd.columns)),
+			constants: make([]protocol.ConstColumn, 0, len(sd.constants)),
+		}
 		for _, f := range sd.columns {
 			wd.columns = append(wd.columns, protocol.Column{ID: f.name, Type: f.typ, Size: wireSize(f.size)})
 		}
@@ -106,9 +110,15 @@ func wireDocumentFromValue(src any, o options, p Profile) (wireDocument, error) 
 		}
 		doc.rowCount += rows.Len()
 		wd.rows = make([]wireRow, 0, rows.Len())
+		// Encoders know the row width. Bound speculative allocation before validation.
+		const maxBlockCells = 1 << 14
+		var cells cellBlock
 		for j := range rows.Len() {
+			if width := len(sd.columns); len(cells) < width {
+				cells = make(cellBlock, width*min(rows.Len()-j, max(1, maxBlockCells/width)))
+			}
 			status, current, original := xmlRowParts(sd, rows.Index(j))
-			row := wireRow{typ: status, values: doc.cells.take(len(sd.columns))}
+			row := wireRow{typ: status, values: cells.take(len(sd.columns))}
 			if status == RowUpdate {
 				row.original = &wireRow{typ: rowOriginal, values: doc.cells.take(len(sd.columns))}
 			}
@@ -247,18 +257,35 @@ func (d *wireDataset) liveFirst() {
 	d.rows = append(d.rows[:n], removed...)
 }
 
-func readWireBytes(r io.Reader, maxBytes int64) ([]byte, error) {
-	if maxBytes == 0 {
-		return nil, errDocumentLimit
+func decodeWire(r io.Reader, b []byte, dst any, o options, p Profile) error {
+	maxBytes := o.limits.MaxDocumentBytes
+	if p.binary() {
+		maxBytes = min(maxBytes, binaryMaxPayload)
 	}
-	b, err := io.ReadAll(&documentReader{r: r, max: maxBytes})
-	if err != nil {
-		return nil, err
+	if maxBytes == 0 || int64(len(b)) > maxBytes {
+		return errDocumentLimit
+	}
+	var err error
+	if r != nil {
+		b, err = io.ReadAll(&documentReader{r: r, max: maxBytes})
+		if err != nil {
+			return err
+		}
 	}
 	if driver.IsZlib(b) {
-		return driver.InflateZlibLimit(b, min(maxBytes, math.MaxInt64-1))
+		b, err = driver.InflateZlibLimit(b, min(maxBytes, math.MaxInt64-1))
+		if err != nil {
+			return err
+		}
 	}
-	return b, nil
+	if p.ssv() {
+		return decodeSSV(b, dst, o, p)
+	}
+	doc, err := parseBinary(b, o)
+	if err != nil {
+		return err
+	}
+	return applyWireDocument(dst, doc, o, p)
 }
 
 func applyWireDocument(dst any, doc wireDocument, o options, p Profile) error {

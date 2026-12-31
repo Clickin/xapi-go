@@ -286,8 +286,10 @@ func newField(sf reflect.StructField, idx []int, kv map[string]string, id string
 	return field{name: id, typ: normalizeWireType(kv["type"]), index: idx, optional: kv["optional"] != "", rowtype: kv["rowtype"] != "", orgrow: kv["orgrow"] != "", constValue: value, hasConstValue: hasValue}
 }
 
+var wireTypeSeparators = strings.NewReplacer("-", "_", " ", "_")
+
 func normalizeWireType(s string) string {
-	normalized := strings.NewReplacer("-", "_", " ", "_").Replace(strings.ToUpper(strings.TrimSpace(s)))
+	normalized := wireTypeSeparators.Replace(strings.ToUpper(strings.TrimSpace(s)))
 	switch normalized {
 	case "BIG_DECIMAL":
 		return "BIGDECIMAL"
@@ -347,22 +349,23 @@ func dup(s string) error { return &TypeError{Want: "unique tag id", Got: s} }
 
 func validateWireColumns(d *dataset, wire map[string]string, o options) error {
 	for id, typ := range wire {
-		var f *field
-		for i := range d.fields {
-			if d.fields[i].name == id {
-				f = &d.fields[i]
-				break
-			}
+		if err := validateWireColumn(d, id, typ, o); err != nil {
+			return err
 		}
-		if f == nil {
-			if o.unknown == ErrorUnknownColumns {
-				return fmt.Errorf("xapi: unknown ColumnInfo column %s.%s", d.name, id)
-			}
-			continue
+	}
+	return nil
+}
+
+func validateWireColumn(d *dataset, id, typ string, o options) error {
+	i, known := d.lookup[id]
+	if !known {
+		if o.unknown == ErrorUnknownColumns {
+			return fmt.Errorf("xapi: unknown ColumnInfo column %s.%s", d.name, id)
 		}
-		if typ != "" && normalizeWireType(typ) != f.typ && o.strict {
-			return fmt.Errorf("xapi: %s.%s wire type %s does not match DTO type %s", d.name, id, typ, f.typ)
-		}
+		return nil
+	}
+	if o.strict && typ != "" && normalizeWireType(typ) != d.fields[i].typ {
+		return fmt.Errorf("xapi: %s.%s wire type %s does not match DTO type %s", d.name, id, typ, d.fields[i].typ)
 	}
 	return nil
 }

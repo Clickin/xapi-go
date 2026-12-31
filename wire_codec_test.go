@@ -274,3 +274,28 @@ func FuzzWireDecode(f *testing.F) {
 		}
 	})
 }
+
+func TestWireCellsCrossBlockBoundary(t *testing.T) {
+	in := formatDocument{Rows: make([]formatRow, 8200)}
+	for i := range in.Rows {
+		in.Rows[i] = formatRow{i + 1, "x"}
+	}
+	for _, p := range []Profile{NexacroSSV, NexacroBinary5000} {
+		data, err := Marshal(in, p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out formatDocument
+		if err := Unmarshal(data, &out, p); err != nil {
+			t.Fatal(err)
+		}
+		if len(out.Rows) != len(in.Rows) {
+			t.Fatalf("%v row count %d", p, len(out.Rows))
+		}
+		for i, row := range out.Rows {
+			if row != in.Rows[i] {
+				t.Fatalf("%v row %d: got %#v", p, i, row)
+			}
+		}
+	}
+}

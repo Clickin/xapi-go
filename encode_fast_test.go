@@ -133,3 +133,65 @@ func FuzzJSONStringMatchesMarshal(f *testing.F) {
 	}
 	f.Fuzz(checkJSONString)
 }
+
+func TestXMLIntegerCellMatchesNormalizedText(t *testing.T) {
+	row := reflect.ValueOf(struct {
+		Small    int32
+		Large    int64
+		Custom   stringerInt
+		Unsigned uint64
+	}{math.MinInt32, math.MinInt64, 17, math.MaxUint64})
+	for _, typ := range []string{"SHORT", "INT", "UINT", "LONG", "ULONG", "DECIMAL", "BIGDECIMAL", "STRING", "BOOLEAN"} {
+		for i := range row.NumField() {
+			v := row.Field(i)
+			f := field{index: []int{i}, name: "id", typ: typ, plan: compileValuePlan(v.Type(), typ, "id")}
+			want, err := xmlFieldCell(v, &f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var buf bytes.Buffer
+			x := &driverXMLWriter{w: bufio.NewWriterSize(&buf, 16), xp: true}
+			if err := x.cell(&f, row, reflect.Value{}, "", false); err != nil {
+				t.Fatal(err)
+			}
+			if err := x.w.Flush(); err != nil {
+				t.Fatal(err)
+			}
+			expected := "<Col id=\"id\">" + want.lexical + "</Col>\n"
+			if want.absent() {
+				expected = ""
+			}
+			if got := buf.String(); got != expected {
+				t.Fatalf("%v as %s: wrote %q, want %q", v.Type(), typ, got, expected)
+			}
+		}
+	}
+}
+
+func TestJSONNumberMatchesLexical(t *testing.T) {
+	for _, x := range []any{int64(math.MinInt64), uint64(math.MaxUint64), float32(1.25), math.MaxFloat64, math.Inf(1), math.Inf(-1), math.NaN(), math.Copysign(0, -1), stringerInt(3)} {
+		v := reflect.ValueOf(x)
+		for _, typ := range []string{"INT", "ULONG", "DOUBLE", "BIGDECIMAL", "STRING"} {
+			p := compileValuePlan(v.Type(), typ, "id")
+			s, err := encodeScalarValue(v, typ)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := []byte(s)
+			if typ == "BIGDECIMAL" || typ == "STRING" || !json.Valid(want) {
+				want, _ = json.Marshal(s)
+			}
+			var buf bytes.Buffer
+			w := &trackedWriter{w: bufio.NewWriterSize(&buf, 16)}
+			if err := writeJSONScalar(w, v, typ, &p); err != nil {
+				t.Fatal(err)
+			}
+			if err := w.w.Flush(); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(buf.Bytes(), want) {
+				t.Fatalf("%T as %s: got %s, want %s", x, typ, buf.Bytes(), want)
+			}
+		}
+	}
+}

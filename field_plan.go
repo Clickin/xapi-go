@@ -24,6 +24,8 @@ type valuePlan struct {
 	normType     string // the type as the conformance codec normalizes it
 	xmlName      [2]string
 	xmlNameOK    [2]bool // xmlName[0] for XPLATFORM, [1] for Nexacro
+	xmlDecodeInt bool    // no pointer, custom unmarshaller or date validation
+	xmlInt       bool    // a signed integer that Java writes as-is
 	jsonKey      string  // the id quoted as json.Marshal quotes it, and a colon
 }
 
@@ -79,6 +81,15 @@ func compileValuePlan(t reflect.Type, typ, name string) valuePlan {
 		break
 	}
 	p.enc = scalarEncodingOf(cur, typ)
+	if p.enc == encInt && len(p.steps) == 0 {
+		p.xmlDecodeInt = typ != "DATE" && typ != "TIME" && typ != "DATETIME" && !reflect.PointerTo(t).Implements(textUnmarshalerType)
+		switch typ {
+		case "LONG", "ULONG", "DECIMAL", "BIGDECIMAL", "STRING":
+			p.xmlInt = true
+		case "SHORT", "INT", "UINT":
+			p.xmlInt = cur.Bits() <= 32
+		}
+	}
 	key, _ := json.Marshal(name)
 	p.jsonKey = string(key) + ":"
 	for i, xp := range []bool{true, false} {

@@ -337,14 +337,15 @@ func (x *driverXMLWriter) dataset(d *dataset, rows reflect.Value, constantsFirst
 	x.raw("\t\t</ColumnInfo>\n\t\t<Rows>\n")
 	var deleted []reflect.Value
 	for i := 0; i < rows.Len(); i++ {
-		if rowType, _, _ := xmlRowParts(d, rows.Index(i)); rowType == RowDelete {
-			deleted = append(deleted, rows.Index(i))
+		rowType, current, original := xmlRowParts(d, rows.Index(i))
+		if rowType == RowDelete {
+			deleted = append(deleted, current)
 			continue
 		}
-		x.row(d, columns, rows.Index(i))
+		x.row(columns, rowType, current, original)
 	}
 	for _, row := range deleted {
-		x.row(d, columns, row)
+		x.row(columns, RowDelete, row, reflect.Value{})
 	}
 	x.raw("\t\t</Rows>\n\t</Dataset>\n")
 }
@@ -420,16 +421,16 @@ func xmlRowParts(d *dataset, rv reflect.Value) (RowType, reflect.Value, reflect.
 	var original reflect.Value
 	rowType := RowNormal
 	if d.tracked {
-		rowType = RowType(rv.FieldByName("Type").Uint())
+		rowType = RowType(rv.Field(0).Uint())
 		original = rv.FieldByName("Original")
-		rv = rv.FieldByName("Current")
+		rv = rv.Field(1)
 	} else if d.rowTypeIndex != nil {
 		rowType = RowType(rv.FieldByIndex(d.rowTypeIndex).Uint())
 		if d.orgRowIndex != nil {
 			original = rv.FieldByIndex(d.orgRowIndex)
 		}
 	}
-	if original.IsValid() && (original.IsNil() || rowType != RowUpdate) {
+	if original.IsValid() && (rowType != RowUpdate || original.IsNil()) {
 		original = reflect.Value{}
 	}
 	if original.IsValid() {
@@ -438,40 +439,26 @@ func xmlRowParts(d *dataset, rv reflect.Value) (RowType, reflect.Value, reflect.
 	return rowType, rv, original
 }
 
-func (x *driverXMLWriter) row(d *dataset, columns []field, rv reflect.Value) {
-	rowType, current, original := xmlRowParts(d, rv)
+func (x *driverXMLWriter) row(columns []field, rowType RowType, current, original reflect.Value) {
 	x.raw("\t\t\t<Row")
 	if rowType != RowNormal {
 		x.raw(` type="` + rowTypeXML(rowType) + `"`)
 	}
 	x.raw(">\n")
 	for i := range columns {
-		f := &columns[i]
-		cell, err := xmlFieldCell(current.FieldByIndex(f.index), f)
-		if err != nil {
+		if err := x.cell(&columns[i], current, original, "\t\t\t\t", false); err != nil {
 			x.fail(err)
 			return
 		}
-		// An updated row starts as a copy of its original row.
-		if cell.state == "missing" && original.IsValid() {
-			if cell, err = xmlFieldCell(original.FieldByIndex(f.index), f); err != nil {
-				x.fail(err)
-				return
-			}
-		}
-		x.cell(f, cell, "\t\t\t\t", false)
 	}
 	if rowType == RowUpdate {
 		x.raw("\t\t\t\t<OrgRow>\n")
 		if original.IsValid() {
 			for i := range columns {
-				f := &columns[i]
-				cell, err := xmlFieldCell(original.FieldByIndex(f.index), f)
-				if err != nil {
+				if err := x.cell(&columns[i], original, reflect.Value{}, "\t\t\t\t\t", true); err != nil {
 					x.fail(err)
 					return
 				}
-				x.cell(f, cell, "\t\t\t\t\t", true)
 			}
 		}
 		x.raw("\t\t\t\t</OrgRow>\n")
@@ -479,23 +466,41 @@ func (x *driverXMLWriter) row(d *dataset, columns []field, rv reflect.Value) {
 	x.raw("\t\t\t</Row>\n")
 }
 
-func (x *driverXMLWriter) cell(f *field, cell xmlCell, indent string, saved bool) {
-	if cell.absent() {
-		// The drivers hold an unset BOOLEAN as false and write it as 0; a
-		// saved row they never filled has no cells.
-		if saved || !strings.EqualFold(f.typ, "BOOLEAN") {
-			return
+func (x *driverXMLWriter) cell(f *field, row, original reflect.Value, indent string, saved bool) error {
+	val := row.FieldByIndex(f.index)
+	var cell xmlCell
+	if !f.plan.xmlInt {
+		var err error
+		cell, err = xmlFieldCell(val, f)
+		// An updated row starts as a copy of its original row.
+		if cell.state == "missing" && original.IsValid() {
+			cell, err = xmlFieldCell(original.FieldByIndex(f.index), f)
 		}
-		cell = xmlCell{state: "value", lexical: "0"}
+		if err != nil {
+			return err
+		}
+		if cell.absent() {
+			// The drivers hold an unset BOOLEAN as false and write it as 0; a
+			// saved row they never filled has no cells.
+			if saved || !strings.EqualFold(f.typ, "BOOLEAN") {
+				return nil
+			}
+			cell = xmlCell{state: "value", lexical: "0"}
+		}
 	}
 	x.raw(indent)
 	x.raw(`<Col id="`)
 	x.name(f)
 	x.raw(`">`)
-	if cell.blob.IsValid() {
+	if f.plan.xmlInt {
+		if x.err == nil {
+			_, x.err = x.w.Write(strconv.AppendInt(x.w.AvailableBuffer(), val.Int(), 10))
+		}
+	} else if cell.blob.IsValid() {
 		x.blob(cell)
 	} else {
 		x.text(cell.lexical)
 	}
 	x.raw("</Col>\n")
+	return nil
 }

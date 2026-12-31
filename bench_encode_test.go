@@ -87,3 +87,26 @@ func BenchmarkEncodeNexacroMixed100(b *testing.B) {
 func BenchmarkEncodeJSONMixed100(b *testing.B) {
 	benchEncode(b, NexacroJSON10, benchMixedValue(100))
 }
+
+func BenchmarkDecodeXPlatformFileList(b *testing.B) {
+	for _, n := range []int{1, 20, 1000} {
+		b.Run(strconv.Itoa(n), func(b *testing.B) {
+			c, err := NewCodec(XPlatformXML4000, WithStrictMode())
+			if err != nil {
+				b.Fatal(err)
+			}
+			data, err := Marshal(benchFileListValue(n), XPlatformXML4000)
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.SetBytes(int64(len(data)))
+			b.ReportAllocs()
+			for b.Loop() {
+				var dst benchFileList
+				if err := c.Decode(bytes.NewReader(data), &dst); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}

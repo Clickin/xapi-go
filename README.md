@@ -58,6 +58,15 @@ err = codec.ReadXMLRows(r, &response, func(dataset string, row any) error {
 마지막 행 이후에도 XML 검증이 실패할 수 있으므로 HTTP 응답을 한 번에 보내야 한다면
 버퍼에 쓴 뒤 반환 오류와 업무 오류 코드를 확인하세요.
 
+HTTP 클라이언트에서도 같은 방식으로 행을 처리할 수 있습니다. 콜백이 반환될 때까지
+다음 행을 읽지 않으며, 콜백 오류가 발생하면 응답 본문을 닫습니다.
+
+```go
+client := xapihttp.Client{HTTP: http.DefaultClient}
+err = client.DoXMLRows(ctx, http.MethodPost, url, request, &response, xapi.NexacroXML4000,
+    func(dataset string, row any) error { return writeUser(row.(*User)) })
+```
+
 XML encoder는 원본 XPLATFORM/Nexacro driver와 같은 byte를 씁니다. UTF-8
 선언, tab 들여쓰기, driver escape(XPLATFORM은 공백과 제어 문자를 `&#N;`로 씀),
 type별 기본 `size`, BLOB의 `encrypt="base64"`를 따르고, 숫자·날짜 lexical은

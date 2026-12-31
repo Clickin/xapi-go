@@ -10,50 +10,53 @@ import (
 	"unicode/utf8"
 )
 
-// jsonStream is the small lexical reader used when a schema contains BLOBs.
+// jsonStream reads a bounded slice or a buffered reader with a running byte count.
 // Unlike encoding/json.Decoder.Token, it can consume a JSON string one decoded
 // byte at a time and feed base64 directly into the destination accumulator.
 type jsonStream struct {
 	r     *bufio.Reader
+	data  []byte
 	n     int64
 	max   int64
 	chunk []byte
 	text  scalarBuffer
 }
 
-func newJSONStream(r io.Reader, max int64) *jsonStream {
-	return &jsonStream{r: bufio.NewReader(r), max: max}
-}
-
 func (s *jsonStream) readByte() (byte, error) {
-	if s.max > 0 && s.n >= s.max {
-		_, err := s.r.ReadByte()
-		if err == nil {
-			return 0, errDocumentLimit
+	if s.r == nil {
+		if len(s.data) == 0 {
+			return 0, io.EOF
 		}
-		return 0, err
+		b := s.data[0]
+		s.data = s.data[1:]
+		return b, nil
 	}
 	b, err := s.r.ReadByte()
 	if err != nil {
 		return 0, err
 	}
-	s.n++
-	if s.max > 0 && s.n > s.max {
+	if s.max > 0 && s.n >= s.max {
 		return 0, errDocumentLimit
 	}
+	s.n++
 	return b, nil
 }
 
 func (s *jsonStream) peekByte() (byte, error) {
-	b, err := s.readByte()
+	if s.r == nil {
+		if len(s.data) == 0 {
+			return 0, io.EOF
+		}
+		return s.data[0], nil
+	}
+	if s.max > 0 && s.n >= s.max {
+		return s.readByte()
+	}
+	b, err := s.r.Peek(1)
 	if err != nil {
 		return 0, err
 	}
-	if err := s.r.UnreadByte(); err != nil {
-		return 0, err
-	}
-	s.n--
-	return b, nil
+	return b[0], nil
 }
 
 func (s *jsonStream) skipSpace() error {
@@ -262,8 +265,38 @@ func (s *jsonStream) readHex4() (uint16, error) {
 	return n, nil
 }
 
-func (s *jsonStream) readString(max int64) (string, error) {
+func (s *jsonStream) readString(max int64, names *dataset) (string, error) {
 	s.text.Reset()
+	// Copy complete, unescaped strings once. Split or invalid input uses the
+	// chunk decoder, which also preserves the first error at a limit boundary.
+	data := s.data
+	if s.r != nil {
+		data, _ = s.r.Peek(s.r.Buffered())
+		if s.max > 0 && int64(len(data)) > s.max-s.n {
+			data = data[:s.max-s.n]
+		}
+	}
+	if len(data) > 1 && data[0] == '"' {
+		for i := 1; i < len(data) && int64(i-1) <= max; i++ {
+			c := data[i]
+			if c < 0x20 || c == '\\' {
+				break
+			}
+			if c == '"' {
+				if !utf8.Valid(data[1:i]) {
+					break
+				}
+				value := s.plainString(data[1:i], names)
+				if s.r != nil {
+					_, _ = s.r.Discard(i + 1)
+					s.n += int64(i + 1)
+				} else {
+					s.data = data[i+1:]
+				}
+				return value, nil
+			}
+		}
+	}
 	err := s.readStringBytes(func(p []byte) error {
 		if int64(s.text.Len()+len(p)) > max {
 			return fmt.Errorf("xapi: scalar limit exceeded")
@@ -275,6 +308,23 @@ func (s *jsonStream) readString(max int64) (string, error) {
 		return "", err
 	}
 	return s.text.String(), nil
+}
+
+// Reuse immutable schema names rather than retaining repeated keys with DTO values.
+func (s *jsonStream) plainString(data []byte, names *dataset) string {
+	if len(data) <= 1 {
+		return string(data)
+	}
+	if names != nil {
+		if string(data) == "_RowType_" {
+			return "_RowType_"
+		}
+		if i, ok := names.lookup[string(data)]; ok {
+			return names.fields[i].name
+		}
+	}
+	s.text.Write(data)
+	return s.text.String()
 }
 
 type streamScalar struct {
@@ -291,7 +341,7 @@ func (s *jsonStream) scalar(max int64) (streamScalar, error) {
 		return streamScalar{}, err
 	}
 	if b == '"' {
-		v, err := s.readString(max)
+		v, err := s.readString(max, nil)
 		return streamScalar{text: v}, err
 	}
 	var want string
@@ -540,7 +590,7 @@ type streamGenericRow struct {
 	values map[string]streamValue
 }
 
-func streamObjectKey(s *jsonStream, first *bool, max int64) (string, bool, error) {
+func streamObjectKey(s *jsonStream, first *bool, max int64, names *dataset) (string, bool, error) {
 	if err := s.skipSpace(); err != nil {
 		return "", false, err
 	}
@@ -569,7 +619,7 @@ func streamObjectKey(s *jsonStream, first *bool, max int64) (string, bool, error
 		return "", true, err
 	}
 	*first = false
-	key, err := s.readString(max)
+	key, err := s.readString(max, names)
 	if err != nil {
 		return "", false, err
 	}
@@ -620,7 +670,7 @@ func (s *jsonStream) streamValue(f *field, o options) (streamValue, error) {
 	return streamValue{text: v.text, null: v.null}, err
 }
 
-func applyStreamValue(dst reflect.Value, f field, v streamValue, o options) error {
+func applyStreamValue(dst reflect.Value, f *field, v streamValue, o options) error {
 	if v.null {
 		return assignJSONNull(dst, o.jsonNull)
 	}
@@ -637,14 +687,17 @@ func applyStreamValue(dst reflect.Value, f field, v streamValue, o options) erro
 	return assignWithOptions(dst, v.text, f.typ, o.limits.MaxBlobBytes, o)
 }
 
-func decodeJSONStreaming(r io.Reader, dst any, o options, s *schema) error {
+func decodeJSONStreaming(r io.Reader, data []byte, dst any, o options, s *schema) error {
 	if o.exactLimits && o.limits.MaxDocumentBytes == 0 {
 		return errDocumentLimit
 	}
 	if o.exactLimits && o.limits.MaxDepth == 0 {
 		return fmt.Errorf("xapi: JSON depth limit exceeded")
 	}
-	js := newJSONStream(r, o.limits.MaxDocumentBytes)
+	js := &jsonStream{data: data, max: o.limits.MaxDocumentBytes}
+	if r != nil {
+		js.r = bufio.NewReader(r)
+	}
 	if err := js.expect('{'); err != nil {
 		return err
 	}
@@ -654,7 +707,7 @@ func decodeJSONStreaming(r io.Reader, dst any, o options, s *schema) error {
 	versionSeen := false
 	first := true
 	for {
-		key, done, err := streamObjectKey(js, &first, o.limits.MaxScalarBytes)
+		key, done, err := streamObjectKey(js, &first, o.limits.MaxScalarBytes, nil)
 		if err != nil {
 			return err
 		}
@@ -730,7 +783,7 @@ func decodeStreamParameters(js *jsonStream, root reflect.Value, s *schema, o opt
 		keys := map[string]bool{}
 		objFirst := true
 		for {
-			key, done, err := streamObjectKey(js, &objFirst, o.limits.MaxScalarBytes)
+			key, done, err := streamObjectKey(js, &objFirst, o.limits.MaxScalarBytes, nil)
 			if err != nil {
 				return err
 			}
@@ -768,7 +821,8 @@ func decodeStreamParameters(js *jsonStream, root reflect.Value, s *schema, o opt
 			}
 		}
 		if valueSeen {
-			for _, f := range s.params {
+			for i := range s.params {
+				f := &s.params[i]
 				if f.name == id {
 					if err := applyStreamValue(root.FieldByIndex(f.index), f, value, o); err != nil {
 						return &PathError{Path: id, Err: err}
@@ -817,7 +871,7 @@ func decodeStreamDataset(js *jsonStream, root reflect.Value, s *schema, o option
 	keys := map[string]bool{}
 	first := true
 	for {
-		key, done, err := streamObjectKey(js, &first, o.limits.MaxScalarBytes)
+		key, done, err := streamObjectKey(js, &first, o.limits.MaxScalarBytes, nil)
 		if err != nil {
 			return err
 		}
@@ -944,7 +998,8 @@ func applyStreamConstants(root reflect.Value, d *dataset, o options, consts map[
 }
 
 func applyStreamConstantsToRow(row reflect.Value, d *dataset, o options, consts map[string]streamValue) error {
-	for _, f := range d.constants {
+	for i := range d.constants {
+		f := &d.constants[i]
 		if value, ok := consts[f.name]; ok {
 			if err := applyStreamValue(row.FieldByIndex(f.index), f, value, o); err != nil {
 				return err
@@ -962,7 +1017,7 @@ func decodeStreamColumnInfo(js *jsonStream, consts map[string]streamValue, wireT
 	columnCount := 0
 	first := true
 	for {
-		key, done, err := streamObjectKey(js, &first, o.limits.MaxScalarBytes)
+		key, done, err := streamObjectKey(js, &first, o.limits.MaxScalarBytes, nil)
 		if err != nil {
 			return err
 		}
@@ -1006,7 +1061,7 @@ func decodeStreamColumnInfo(js *jsonStream, consts map[string]streamValue, wireT
 			entryKeys := map[string]bool{}
 			entryFirst := true
 			for {
-				entryKey, entryDone, err := streamObjectKey(js, &entryFirst, o.limits.MaxScalarBytes)
+				entryKey, entryDone, err := streamObjectKey(js, &entryFirst, o.limits.MaxScalarBytes, nil)
 				if err != nil {
 					return err
 				}
@@ -1182,7 +1237,7 @@ func decodeStreamRow(js *jsonStream, d *dataset, o options, rv reflect.Value, ri
 	seenRowType := false
 	first := true
 	for {
-		key, done, err := streamObjectKey(js, &first, o.limits.MaxScalarBytes)
+		key, done, err := streamObjectKey(js, &first, o.limits.MaxScalarBytes, d)
 		if err != nil {
 			return 0, err
 		}
@@ -1213,8 +1268,8 @@ func decodeStreamRow(js *jsonStream, d *dataset, o options, rv reflect.Value, ri
 				}
 				seenFields[word] |= uint64(1) << bit
 			}
-			f := d.fields[fieldIndex]
-			v, err := js.streamValue(&f, o)
+			f := &d.fields[fieldIndex]
+			v, err := js.streamValue(f, o)
 			if err != nil {
 				return 0, err
 			}
@@ -1265,7 +1320,7 @@ func readStreamGenericRows(js *jsonStream, o options) ([]streamGenericRow, error
 		keys := map[string]bool{}
 		objFirst := true
 		for {
-			key, done, err := streamObjectKey(js, &objFirst, o.limits.MaxScalarBytes)
+			key, done, err := streamObjectKey(js, &objFirst, o.limits.MaxScalarBytes, nil)
 			if err != nil {
 				return nil, err
 			}
@@ -1306,7 +1361,7 @@ func applyBufferedRow(rv reflect.Value, d *dataset, o options, generic streamGen
 			}
 			continue
 		}
-		f := d.fields[fieldIndex]
+		f := &d.fields[fieldIndex]
 		if err := applyStreamValue(rv.FieldByIndex(f.index), f, v, o); err != nil {
 			return &PathError{Path: fmt.Sprintf("%s[%d].%s", d.name, ri, key), Err: err}
 		}

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"reflect"
 	"strconv"
 	"strings"
@@ -25,8 +26,7 @@ func encodeJSON(w io.Writer, src any, o options) error {
 }
 
 func encodeJSONBuffered(bw *bufio.Writer, src any, o options) error {
-	tw := &trackedWriter{w: bw}
-	var w io.Writer = tw
+	w := &trackedWriter{w: bw}
 	v := reflect.ValueOf(src)
 	if v.Kind() == reflect.Pointer {
 		v = v.Elem()
@@ -41,15 +41,11 @@ func encodeJSONBuffered(bw *bufio.Writer, src any, o options) error {
 	if e = enforceValueLimits(v, s, o); e != nil {
 		return e
 	}
-	if _, e = io.WriteString(w, "{\"version\":\"1.0\""); e != nil {
+	if _, e = w.WriteString("{\"version\":\"1.0\""); e != nil {
 		return e
 	}
-	wrote := true
 	if len(s.params) > 0 {
-		if wrote {
-			io.WriteString(w, ",")
-		}
-		io.WriteString(w, "\"Parameters\":[")
+		w.WriteString(`,"Parameters":[`)
 		first := true
 		for i := range s.params {
 			f := &s.params[i]
@@ -57,43 +53,40 @@ func encodeJSONBuffered(bw *bufio.Writer, src any, o options) error {
 				continue
 			}
 			if !first {
-				io.WriteString(w, ",")
+				w.WriteString(",")
 			}
 			first = false
-			writeJSONParam(w, v, f, o)
+			writeJSONParam(w, v, f)
 		}
-		io.WriteString(w, "]")
-		wrote = true
+		w.WriteString("]")
 	}
 	if len(s.datasets) > 0 {
-		if wrote {
-			io.WriteString(w, ",")
-		}
-		io.WriteString(w, "\"Datasets\":[")
+		w.WriteString(`,"Datasets":[`)
 		for i := range s.datasets {
 			d := &s.datasets[i]
 			if i > 0 {
-				io.WriteString(w, ",")
+				w.WriteString(",")
 			}
-			if e := writeJSONDataset(w, v.FieldByIndex(d.index), d, o); e != nil {
+			if e := writeJSONDataset(w, v.FieldByIndex(d.index), d); e != nil {
 				return e
 			}
 		}
-		io.WriteString(w, "]")
+		w.WriteString("]")
 	}
-	_, e = io.WriteString(w, "}")
-	if e == nil && tw.err != nil {
-		e = tw.err
+	_, e = w.WriteString("}")
+	if e == nil && w.err != nil {
+		e = w.err
 	}
 	return e
 }
 
 type trackedWriter struct {
-	w   *bufio.Writer
-	err error
+	w      *bufio.Writer
+	err    error
+	number [maxFloatLexical]byte
 }
 
-// WriteString keeps io.WriteString from copying every string to a slice.
+// WriteString records the first writer failure, including short writes.
 func (t *trackedWriter) WriteString(s string) (int, error) {
 	if t.err != nil {
 		return 0, t.err
@@ -121,196 +114,168 @@ func (t *trackedWriter) Write(p []byte) (int, error) {
 	}
 	return n, e
 }
-func writeJSONParam(w io.Writer, v reflect.Value, f *field, o options) error {
-	io.WriteString(w, "{")
+func writeJSONParam(w *trackedWriter, v reflect.Value, f *field) error {
+	w.WriteString("{")
 	writeJSONKey(w, "id", f.name)
-	io.WriteString(w, ",")
+	w.WriteString(",")
 	writeJSONKey(w, "type", strings.ToLower(f.typ))
 	if f.size > 0 {
-		io.WriteString(w, ",")
+		w.WriteString(",")
 		writeJSONInt(w, "size", f.size)
 	}
-	io.WriteString(w, ",\"value\":")
-	e := writeJSONScalar(w, v.FieldByIndex(f.index), f.typ, &f.plan, o)
-	io.WriteString(w, "}")
+	w.WriteString(",\"value\":")
+	e := writeJSONScalar(w, v.FieldByIndex(f.index), f.typ, &f.plan)
+	w.WriteString("}")
 	return e
 }
-func writeJSONDataset(w io.Writer, v reflect.Value, d *dataset, o options) error {
-	io.WriteString(w, "{")
+func writeJSONDataset(w *trackedWriter, v reflect.Value, d *dataset) error {
+	w.WriteString("{")
 	writeJSONKey(w, "id", d.name)
-	io.WriteString(w, ",\"ColumnInfo\":")
-	if e := writeJSONColumnInfo(w, d, o); e != nil {
+	w.WriteString(",\"ColumnInfo\":")
+	if e := writeJSONColumnInfo(w, d); e != nil {
 		return e
 	}
-	io.WriteString(w, ",\"Rows\":[")
+	w.WriteString(",\"Rows\":[")
 	for i := 0; i < v.Len(); i++ {
 		if i > 0 {
-			io.WriteString(w, ",")
+			w.WriteString(",")
 		}
-		rv := v.Index(i)
-		if rv.Kind() == reflect.Pointer {
-			rv = rv.Elem()
+		status, rv, original := xmlRowParts(d, v.Index(i))
+		if err := writeJSONRow(w, rv, rowTypeJSON(status), d); err != nil {
+			return err
 		}
-		status := RowNormal
-		var original reflect.Value
-		if d.tracked {
-			status = RowType(rv.FieldByName("Type").Uint())
-			original = rv.FieldByName("Original")
-			rv = rv.FieldByName("Current")
-		} else if d.rowTypeIndex != nil {
-			status = RowType(rv.FieldByIndex(d.rowTypeIndex).Uint())
-			if d.orgRowIndex != nil {
-				original = rv.FieldByIndex(d.orgRowIndex)
+		if original.IsValid() {
+			w.WriteString(",")
+			if err := writeJSONRow(w, original, "O", d); err != nil {
+				return err
 			}
-		}
-		io.WriteString(w, "{")
-		writeJSONKey(w, "_RowType_", rowTypeJSON(status))
-		for j := range d.fields {
-			f := &d.fields[j]
-			if f.constant {
-				continue
-			}
-			if f.plan.absent(rv.FieldByIndex(f.index), f.optional) {
-				continue
-			}
-			io.WriteString(w, ",")
-			writeJSONFieldName(w, f)
-			if e := writeJSONScalar(w, rv.FieldByIndex(f.index), f.typ, &f.plan, o); e != nil {
-				return e
-			}
-		}
-		io.WriteString(w, "}")
-		if (d.tracked || d.orgRowIndex != nil) && status == RowUpdate && original.IsValid() && !original.IsNil() {
-			io.WriteString(w, ",{")
-			writeJSONKey(w, "_RowType_", "O")
-			ov := original.Elem()
-			for j := range d.fields {
-				f := &d.fields[j]
-				if f.constant {
-					continue
-				}
-				if f.plan.absent(ov.FieldByIndex(f.index), f.optional) {
-					continue
-				}
-				io.WriteString(w, ",")
-				writeJSONFieldName(w, f)
-				if e := writeJSONScalar(w, ov.FieldByIndex(f.index), f.typ, &f.plan, o); e != nil {
-					return e
-				}
-			}
-			io.WriteString(w, "}")
 		}
 	}
-	io.WriteString(w, "]}")
+	w.WriteString("]}")
 	return nil
 }
-func writeJSONColumnInfo(w io.Writer, d *dataset, o options) error {
-	io.WriteString(w, "{\"Column\":[")
-	first := true
-	for _, f := range d.fields {
-		if f.constant {
+
+func writeJSONRow(w *trackedWriter, row reflect.Value, status string, d *dataset) error {
+	w.WriteString(`{"_RowType_":"`)
+	w.WriteString(status)
+	w.WriteString(`"`)
+	for j := range d.columns {
+		f := &d.columns[j]
+		v := row.FieldByIndex(f.index)
+		if f.plan.absent(v, f.optional) {
 			continue
 		}
-		if !first {
-			io.WriteString(w, ",")
-		}
-		first = false
-		io.WriteString(w, "{")
-		writeJSONKey(w, "id", f.name)
-		io.WriteString(w, ",")
-		writeJSONKey(w, "type", strings.ToLower(f.typ))
-		if f.size > 0 {
-			io.WriteString(w, ",")
-			writeJSONInt(w, "size", f.size)
-		}
-		io.WriteString(w, "}")
-	}
-	io.WriteString(w, "]")
-	var consts []field
-	for _, f := range d.fields {
-		if f.constant {
-			consts = append(consts, f)
+		w.WriteString(",")
+		writeJSONFieldName(w, f)
+		if err := writeJSONScalar(w, v, f.typ, &f.plan); err != nil {
+			return err
 		}
 	}
-	if len(consts) > 0 {
-		io.WriteString(w, ",\"ConstColumn\":[")
-		for i, f := range consts {
-			if i > 0 {
-				io.WriteString(w, ",")
-			}
-			zero := reflect.New(d.elem).Elem()
-			io.WriteString(w, "{")
-			writeJSONKey(w, "id", f.name)
-			io.WriteString(w, ",")
-			writeJSONKey(w, "type", strings.ToLower(f.typ))
-			if f.size > 0 {
-				io.WriteString(w, ",")
-				writeJSONInt(w, "size", f.size)
-			}
-			io.WriteString(w, ",\"value\":")
-			if f.hasConstValue {
-				if f.typ == "BLOB" {
-					io.WriteString(w, `"`)
-					io.WriteString(w, f.constValue)
-					io.WriteString(w, `"`)
-				} else if err := writeJSONScalar(w, reflect.ValueOf(f.constValue), f.typ, nil, o); err != nil {
-					return err
-				}
-			} else if e := writeJSONScalar(w, zero.FieldByIndex(f.index), f.typ, &f.plan, o); e != nil {
-				return e
-			}
-			io.WriteString(w, "}")
-		}
-		io.WriteString(w, "]")
-	}
-	io.WriteString(w, "}")
+	w.WriteString("}")
 	return nil
 }
-func writeJSONKey(w io.Writer, k, v string) error {
+
+func writeJSONColumnInfo(w *trackedWriter, d *dataset) error {
+	w.WriteString("{\"Column\":[")
+	for i := range d.columns {
+		f := &d.columns[i]
+		if i > 0 {
+			w.WriteString(",")
+		}
+		w.WriteString("{")
+		writeJSONKey(w, "id", f.name)
+		w.WriteString(",")
+		writeJSONKey(w, "type", strings.ToLower(f.typ))
+		if f.size > 0 {
+			w.WriteString(",")
+			writeJSONInt(w, "size", f.size)
+		}
+		w.WriteString("}")
+	}
+	w.WriteString("]")
+	if len(d.constants) > 0 {
+		w.WriteString(",\"ConstColumn\":[")
+		for i := range d.constants {
+			f := &d.constants[i]
+			if i > 0 {
+				w.WriteString(",")
+			}
+			w.WriteString("{")
+			writeJSONKey(w, "id", f.name)
+			w.WriteString(",")
+			writeJSONKey(w, "type", strings.ToLower(f.typ))
+			if f.size > 0 {
+				w.WriteString(",")
+				writeJSONInt(w, "size", f.size)
+			}
+			w.WriteString(",\"value\":")
+			if f.hasConstValue {
+				if f.typ == "BLOB" {
+					w.WriteString(`"`)
+					w.WriteString(f.constValue)
+					w.WriteString(`"`)
+				} else if err := writeJSONScalar(w, reflect.ValueOf(f.constValue), f.typ, nil); err != nil {
+					return err
+				}
+			} else if e := writeJSONScalar(w, reflect.New(d.elem).Elem().FieldByIndex(f.index), f.typ, &f.plan); e != nil {
+				return e
+			}
+			w.WriteString("}")
+		}
+		w.WriteString("]")
+	}
+	w.WriteString("}")
+	return nil
+}
+func writeJSONKey(w *trackedWriter, k, v string) error {
 	writeJSONString(w, k)
-	io.WriteString(w, ":")
+	w.WriteString(":")
 	return writeJSONString(w, v)
 }
-func writeJSONName(w io.Writer, k string) {
+func writeJSONName(w *trackedWriter, k string) {
 	writeJSONString(w, k)
-	io.WriteString(w, ":")
+	w.WriteString(":")
 }
 
 // writeJSONFieldName writes a field's key, quoted once at schema compilation.
-func writeJSONFieldName(w io.Writer, f *field) {
+func writeJSONFieldName(w *trackedWriter, f *field) {
 	if f.plan.compiled {
-		io.WriteString(w, f.plan.jsonKey)
+		w.WriteString(f.plan.jsonKey)
 		return
 	}
 	writeJSONName(w, f.name)
 }
 
-// writeJSONString writes s as json.Marshal does. A string Marshal would copy
-// unchanged (valid UTF-8 without quotes, backslashes, control characters, the
-// HTML characters < > & and U+2028/U+2029) is written between quotes as it
-// is; any other goes through Marshal.
-func writeJSONString(w io.Writer, s string) error {
-	if !jsonPlainString(s) {
-		b, _ := json.Marshal(s)
-		_, e := w.Write(b)
-		return e
+var jsonEscapes = func() (refs [256]string) {
+	const hex = "0123456789abcdef"
+	for c := range 32 {
+		refs[c] = `\u00` + string(hex[c>>4]) + string(hex[c&15])
 	}
-	io.WriteString(w, `"`)
-	io.WriteString(w, s)
-	_, e := io.WriteString(w, `"`)
-	return e
-}
+	refs['\b'], refs['\f'], refs['\n'], refs['\r'], refs['\t'] = `\b`, `\f`, `\n`, `\r`, `\t`
+	refs['"'], refs['\\'] = `\"`, `\\`
+	refs['<'], refs['>'], refs['&'] = `\u003c`, `\u003e`, `\u0026`
+	return
+}()
 
-func jsonPlainString(s string) bool {
+// Keep json.Marshal's replacement and escaping for invalid UTF-8 and line separators.
+func writeJSONString(w *trackedWriter, s string) error {
+	if !utf8.ValidString(s) || strings.Contains(s, "\u2028") || strings.Contains(s, "\u2029") {
+		b, _ := json.Marshal(s)
+		_, err := w.Write(b)
+		return err
+	}
+	w.WriteString(`"`)
+	start := 0
 	for i := 0; i < len(s); i++ {
-		switch c := s[i]; {
-		case c < 0x20, c == '"', c == '\\', c == '<', c == '>', c == '&':
-			return false
-		case c == 0xE2 && i+2 < len(s) && s[i+1] == 0x80 && (s[i+2] == 0xA8 || s[i+2] == 0xA9):
-			return false // U+2028, U+2029
+		if ref := jsonEscapes[s[i]]; ref != "" {
+			w.WriteString(s[start:i])
+			w.WriteString(ref)
+			start = i + 1
 		}
 	}
-	return utf8.ValidString(s)
+	w.WriteString(s[start:])
+	_, err := w.WriteString(`"`)
+	return err
 }
 
 // jsonValidScalar is json.Valid([]byte(s)), skipping the copy and the scan
@@ -364,26 +329,26 @@ func jsonCanonicalNumber(s string) bool {
 	return i == len(s)
 }
 
-func writeJSONInt(w io.Writer, k string, v int) error {
+func writeJSONInt(w *trackedWriter, k string, v int) error {
 	if e := writeJSONString(w, k); e != nil {
 		return e
 	}
-	if _, e := io.WriteString(w, ":"); e != nil {
+	if _, e := w.WriteString(":"); e != nil {
 		return e
 	}
-	_, e := io.WriteString(w, strconv.Itoa(v))
+	_, e := w.WriteString(strconv.Itoa(v))
 	return e
 }
 
 // writeJSONScalar writes val, a value of the field plan describes; plan is
 // nil for a value of another type, such as a constant's tag value.
-func writeJSONScalar(w io.Writer, val reflect.Value, typ string, plan *valuePlan, o options) error {
+func writeJSONScalar(w *trackedWriter, val reflect.Value, typ string, plan *valuePlan) error {
 	if plan == nil {
 		plan = &valuePlan{}
 	}
 	reached := false
 	if unwrapped, _, null := plan.state(val); null {
-		_, e := io.WriteString(w, "null")
+		_, e := w.WriteString("null")
 		return e
 	} else if unwrapped.IsValid() {
 		val, reached = unwrapped, plan.compiled
@@ -391,7 +356,7 @@ func writeJSONScalar(w io.Writer, val reflect.Value, typ string, plan *valuePlan
 		val = reflect.Zero(val.Type().Elem())
 	}
 	if typ == "BLOB" {
-		io.WriteString(w, "\"")
+		w.WriteString("\"")
 		var r io.ReadCloser
 		switch v := val.Interface().(type) {
 		case []byte:
@@ -418,8 +383,28 @@ func writeJSONScalar(w io.Writer, val reflect.Value, typ string, plan *valuePlan
 		if re != nil {
 			return re
 		}
-		_, e = io.WriteString(w, "\"")
+		_, e = w.WriteString("\"")
 		return e
+	}
+	// DECIMAL and BIGDECIMAL retain their quoted lexical representation.
+	literal := typ == "SHORT" || typ == "INT" || typ == "LONG" || typ == "UINT" || typ == "ULONG" || typ == "FLOAT" || typ == "DOUBLE" || typ == "BOOLEAN"
+	if reached && literal {
+		var n []byte
+		switch plan.enc {
+		case encInt:
+			n = strconv.AppendInt(w.number[:0], val.Int(), 10)
+		case encUint:
+			n = strconv.AppendUint(w.number[:0], val.Uint(), 10)
+		case encFloat32, encFloat64:
+			f := val.Float()
+			if !math.IsInf(f, 0) && !math.IsNaN(f) {
+				n = strconv.AppendFloat(w.number[:0], f, 'g', -1, val.Type().Bits())
+			}
+		}
+		if n != nil {
+			_, err := w.Write(n)
+			return err
+		}
 	}
 	var ss string
 	var e error
@@ -431,8 +416,8 @@ func writeJSONScalar(w io.Writer, val reflect.Value, typ string, plan *valuePlan
 	if e != nil {
 		return e
 	}
-	if typ != "DECIMAL" && typ != "BIGDECIMAL" && ((typ == "SHORT" || typ == "INT" || typ == "LONG" || typ == "UINT" || typ == "ULONG" || typ == "FLOAT" || typ == "DOUBLE" || typ == "BOOLEAN") && jsonValidScalar(ss) || ((typ == "DECIMAL" || typ == "BIGDECIMAL") && o.bigDecimal == BigDecimalAsNumber && jsonValidScalar(ss))) {
-		_, e = io.WriteString(w, ss)
+	if literal && jsonValidScalar(ss) {
+		_, e = w.WriteString(ss)
 		return e
 	}
 	return writeJSONString(w, ss)
@@ -476,7 +461,7 @@ func validRowTypeJSON(s string) bool {
 		return false
 	}
 }
-func decodeJSON(r io.Reader, dst any, o options) error {
+func decodeJSON(r io.Reader, data []byte, dst any, o options) error {
 	v := reflect.ValueOf(dst)
 	if v.Kind() != reflect.Pointer || v.Elem().Kind() != reflect.Struct {
 		return fmt.Errorf("xapi: destination must be pointer to struct")
@@ -488,7 +473,7 @@ func decodeJSON(r io.Reader, dst any, o options) error {
 	if e = enforceSchemaLimits(s, o); e != nil {
 		return e
 	}
-	return decodeJSONStreaming(r, dst, o, s)
+	return decodeJSONStreaming(r, data, dst, o, s)
 }
 
 func decodeParameters(dec *json.Decoder, root reflect.Value, s *schema, o options) error {

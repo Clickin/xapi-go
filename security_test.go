@@ -34,9 +34,10 @@ func TestXMLRejectsDTD(t *testing.T) {
 
 func TestXMLRejectsDuplicateAttributes(t *testing.T) {
 	var out struct{}
-	x := `<Root ver="4000" ver="4000"/>`
-	if err := Unmarshal([]byte(x), &out, XPlatformXML4000); err == nil {
-		t.Fatal("duplicate XML attribute accepted")
+	for _, x := range []string{`<Root ver="4000" ver="4000"/>`, `<Root a="1" ver="4000" b="2" ver="4000"/>`} {
+		if err := Unmarshal([]byte(x), &out, XPlatformXML4000); err == nil {
+			t.Fatalf("duplicate XML attribute accepted in %s", x)
+		}
 	}
 }
 

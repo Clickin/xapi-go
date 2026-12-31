@@ -66,17 +66,6 @@ func (r *binaryReader) shortString() (string, error) {
 	return string(b), e
 }
 
-func decodeBinary(r io.Reader, dst any, o options, p Profile) error {
-	b, e := readWireBytes(r, min(o.limits.MaxDocumentBytes, binaryMaxPayload))
-	if e != nil {
-		return e
-	}
-	doc, e := parseBinary(b, o)
-	if e != nil {
-		return e
-	}
-	return applyWireDocument(dst, doc, o, p)
-}
 func parseBinary(b []byte, o options) (wireDocument, error) {
 	if len(b) == 0 {
 		return wireDocument{}, fmt.Errorf("xapi: empty PlatformBinary payload")
@@ -300,6 +289,10 @@ func readBinaryDataset(r *binaryReader, doc *wireDocument, o options) error {
 		}
 		if rr.remaining() != 0 {
 			return fmt.Errorf("xapi: trailing binary row")
+		}
+		if doc.rowCount == 0 {
+			// Estimate the first dataset only. Later rows can have different lengths.
+			d.rows = make([]wireRow, 0, min(o.limits.MaxRows, 1<<14, 1+r.remaining()/(rowLen+2)))
 		}
 		doc.rowCount++
 		d.rows = append(d.rows, row)

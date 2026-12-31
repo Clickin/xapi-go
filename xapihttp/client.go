@@ -19,6 +19,28 @@ type Client struct {
 }
 
 func (c Client) Do(ctx context.Context, method, url string, src, dst any, profile xapi.Profile, options ...xapi.Option) error {
+	return c.do(ctx, method, url, src, profile, options, func(r io.Reader) error {
+		return xapi.Decode(r, dst, profile, options...)
+	})
+}
+
+// DoXMLRows streams response rows synchronously. As in Codec.ReadXMLRows,
+// the row pointer is valid only during visit. A visitor error stops the read
+// and closes the response. A later parse error may follow successful visits.
+func (c Client) DoXMLRows(ctx context.Context, method, url string, src, dst any, profile xapi.Profile, visit func(string, any) error, options ...xapi.Option) error {
+	if visit == nil || (profile != xapi.XPlatformXML4000 && profile != xapi.XPlatformXML5000 && profile != xapi.NexacroXML4000) {
+		return fmt.Errorf("xapihttp: DoXMLRows requires an XML profile and visitor")
+	}
+	codec, err := xapi.NewCodec(profile, options...)
+	if err != nil {
+		return err
+	}
+	return c.do(ctx, method, url, src, profile, options, func(r io.Reader) error {
+		return codec.ReadXMLRows(r, dst, visit)
+	})
+}
+
+func (c Client) do(ctx context.Context, method, url string, src any, profile xapi.Profile, options []xapi.Option, decode func(io.Reader) error) error {
 	hc := c.HTTP
 	if hc == nil {
 		hc = http.DefaultClient
@@ -56,5 +78,5 @@ func (c Client) Do(ctx context.Context, method, url string, src, dst any, profil
 			return fmt.Errorf("xapihttp: response profile %s does not match requested %s", rp, profile)
 		}
 	}
-	return xapi.Decode(resp.Body, dst, profile, options...)
+	return decode(resp.Body)
 }

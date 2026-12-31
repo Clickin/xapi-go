@@ -192,13 +192,10 @@ func (c *Codec) Decode(r io.Reader, dst any) error {
 		return fmt.Errorf("xapi: nil destination")
 	}
 	if c.profile.json() {
-		return decodeJSON(r, dst, c.opts)
+		return decodeJSON(r, nil, dst, c.opts)
 	}
-	if c.profile.ssv() {
-		return decodeSSV(r, dst, c.opts, c.profile)
-	}
-	if c.profile.binary() {
-		return decodeBinary(r, dst, c.opts, c.profile)
+	if c.profile.ssv() || c.profile.binary() {
+		return decodeWire(r, nil, dst, c.opts, c.profile)
 	}
 	return decodeXML(r, dst, c.opts, c.profile, nil)
 }
@@ -240,7 +237,21 @@ func Marshal(src any, p Profile, os ...Option) ([]byte, error) {
 	return b.Bytes(), e
 }
 func Unmarshal(b []byte, dst any, p Profile, os ...Option) error {
-	return Decode(bytes.NewReader(b), dst, p, os...)
+	c, err := NewCodec(p, os...)
+	if err != nil {
+		return err
+	}
+	if dst != nil && len(b) > 0 && int64(len(b)) <= c.opts.limits.MaxDocumentBytes {
+		switch {
+		case p.json():
+			return decodeJSON(nil, b, dst, c.opts)
+		case p.ssv(), p.binary():
+			return decodeWire(nil, b, dst, c.opts, p)
+		case !needsControlReader(b):
+			return decodeXMLInput(nil, b, dst, c.opts, p, nil)
+		}
+	}
+	return c.Decode(bytes.NewReader(b), dst)
 }
 func Validate(dst any, _ ...Option) error {
 	if dst == nil {

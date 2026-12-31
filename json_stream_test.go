@@ -1,6 +1,12 @@
 package xapi
 
-import "testing"
+import (
+	"bytes"
+	"fmt"
+	"reflect"
+	"strings"
+	"testing"
+)
 
 func TestJSONConsecutiveUpdates(t *testing.T) {
 	type response struct {
@@ -24,5 +30,49 @@ func TestJSONConsecutiveUpdates(t *testing.T) {
 	data := []byte(`{"Datasets":[{"id":"rows","ColumnInfo":{"Column":[]},` + rows + `}]}`)
 	if err := Unmarshal(data, &out, NexacroJSON10, WithStrictMode()); err == nil || len(out.Rows) != 0 {
 		t.Fatalf("expected failure before second update: %v %+v", err, out)
+	}
+}
+
+func TestJSONSliceMatchesSplitInput(t *testing.T) {
+	for _, fields := range []string{
+		`"id":12,"name":"한글"`,
+		`"id":-12,"n\u0061me":"\\\u0051"`,
+		`"id":4,"\u0069d":9`,
+		`"name":"` + strings.Repeat("가", 1500) + `"`,
+		`"name":"` + "\xff" + `"`,
+		`"name":"` + "\x01" + `"`,
+	} {
+		data := []byte(`{"version":"1.0","Datasets":[{"id":"rows","ColumnInfo":{"Column":[]},"Rows":[{` + fields + `}]}]}`)
+		for _, max := range []int64{12, 1 << 16} {
+			opts := []Option{WithStrictMode(), WithLimits(Limits{MaxScalarBytes: max, MaxDocumentBytes: int64(len(data))})}
+			var split, direct, buffered benchmarkResponse
+			first := Decode(chunkReader{bytes.NewReader(data), 1}, &split, NexacroJSON10, opts...)
+			second := Unmarshal(data, &direct, NexacroJSON10, opts...)
+			third := Decode(bytes.NewReader(data), &buffered, NexacroJSON10, opts...)
+			if fmt.Sprint(first) != fmt.Sprint(second) || fmt.Sprint(first) != fmt.Sprint(third) || !reflect.DeepEqual(split, direct) || !reflect.DeepEqual(split, buffered) {
+				t.Fatalf("limit %d: split %v, direct %v, buffered %v", max, first, second, third)
+			}
+		}
+	}
+}
+
+func TestUnmarshalDoesNotBorrowInput(t *testing.T) {
+	for _, p := range []Profile{NexacroJSON10, NexacroSSV, NexacroBinary5000} {
+		want := benchmarkRows(3)
+		data, err := Marshal(want, p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := Unmarshal(data, &benchmarkResponse{}, p, WithLimits(Limits{MaxDocumentBytes: int64(len(data) - 1)})); err == nil {
+			t.Fatalf("%v accepted excess bytes", p)
+		}
+		var got benchmarkResponse
+		if err := Unmarshal(data, &got, p, WithLimits(Limits{MaxDocumentBytes: int64(len(data))})); err != nil {
+			t.Fatal(err)
+		}
+		clear(data)
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("input reuse changed %v: %#v", p, got)
+		}
 	}
 }

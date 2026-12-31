@@ -60,6 +60,8 @@ func encodeSSV(w io.Writer, src any, o options, p Profile) error {
 			b.WriteString(s)
 		}
 		b.WriteString(record)
+		// Use the first row to bound growth for similarly sized records.
+		start := b.Len()
 		for j := range d.rows {
 			for r := &d.rows[j]; r != nil; r = r.original {
 				if r.typ == rowOriginal {
@@ -80,6 +82,10 @@ func encodeSSV(w io.Writer, src any, o options, p Profile) error {
 					return errDocumentLimit
 				}
 			}
+			if j == 0 && len(d.rows) > 1 && b.Cap() < 512<<10 {
+				n := min(len(d.rows)-1, 1<<14) * min(b.Len()-start, 32)
+				b.Grow(int(min(int64(n), o.limits.MaxDocumentBytes-int64(b.Len()))))
+			}
 		}
 		if p == NexacroSSV || i+1 < len(doc.datasets) {
 			write("")
@@ -95,11 +101,7 @@ func encodeSSV(w io.Writer, src any, o options, p Profile) error {
 	return err
 }
 
-func decodeSSV(r io.Reader, dst any, o options, p Profile) error {
-	b, err := readWireBytes(r, o.limits.MaxDocumentBytes)
-	if err != nil {
-		return err
-	}
+func decodeSSV(b []byte, dst any, o options, p Profile) error {
 	text := driver.SSVText(b)
 	const unit, record = ssvUS, ssvRS
 	header, text, _ := strings.Cut(text, record)
@@ -110,7 +112,9 @@ func decodeSSV(r io.Reader, dst any, o options, p Profile) error {
 	params := map[string]int{}
 	var d *wireDataset
 	profile := p.String()
-	for rec := range strings.SplitSeq(text, record) {
+	for text != "" {
+		var rec string
+		rec, text, _ = strings.Cut(text, record)
 		if rec == "" {
 			d = nil
 			continue
@@ -185,6 +189,11 @@ func decodeSSV(r io.Reader, dst any, o options, p Profile) error {
 			}
 		} else if doc.rowCount >= o.limits.MaxRows {
 			return fmt.Errorf("xapi: row limit exceeded")
+		}
+		if doc.rowCount == 0 {
+			// Count only the first dataset and cap the estimate on untrusted input.
+			tail, _, _ := strings.Cut(text, record+record)
+			d.rows = make([]wireRow, 0, min(o.limits.MaxRows, 1<<14, 2+strings.Count(tail, record)))
 		}
 		row := wireRow{typ: parseRowType(kind)}
 		if has {

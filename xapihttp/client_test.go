@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	xapi "github.com/Clickin/xapi-go"
 )
@@ -105,5 +106,42 @@ func TestClientRejectsWrongResponseFormat(t *testing.T) {
 	err := (Client{HTTP: hc}).Do(context.Background(), http.MethodPost, "http://xapi.test", struct{}{}, &struct{}{}, xapi.NexacroXML4000)
 	if err == nil || !strings.Contains(err.Error(), "does not match") {
 		t.Fatalf("wrong response format: %v", err)
+	}
+}
+
+func TestDoXMLRowsStopsBeforeEOF(t *testing.T) {
+	type row struct {
+		ID int `xapi:"col=id,type=INT"`
+	}
+	var dst struct {
+		Rows []row `xapi:"dataset=rows"`
+	}
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	stop := context.AfterFunc(ctx, func() { pw.CloseWithError(ctx.Err()) })
+	defer stop()
+	client := Client{HTTP: &http.Client{Transport: roundTrip(func(req *http.Request) (*http.Response, error) {
+		defer req.Body.Close()
+		if _, err := io.Copy(io.Discard, req.Body); err != nil {
+			return nil, err
+		}
+		go io.WriteString(pw, `<Root><Dataset id="rows"><ColumnInfo><Column id="id" type="INT"/></ColumnInfo><Rows><Row><Col id="id">123</Col></Row>`)
+		return &http.Response{StatusCode: 200, Body: pr}, nil
+	})}}
+	calls := 0
+	err := client.DoXMLRows(ctx, http.MethodPost, "http://xapi.test", struct{}{}, &dst, xapi.XPlatformXML5000, func(ds string, v any) error {
+		calls++
+		if ds != "rows" || v.(*row).ID != 123 {
+			t.Fatalf("unexpected row %v", v)
+		}
+		return io.ErrUnexpectedEOF
+	})
+	if err != io.ErrUnexpectedEOF || calls != 1 || dst.Rows != nil {
+		t.Fatalf("got %v, %d visits, dst=%v", err, calls, dst)
+	}
+	if _, err := pw.Write([]byte("x")); err != io.ErrClosedPipe {
+		t.Fatalf("body not closed: %v", err)
 	}
 }
