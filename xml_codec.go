@@ -47,13 +47,9 @@ func decodeXMLInput(r io.Reader, data []byte, dst any, o options, p Profile, vis
 		dec.Reset(r, xmlOptions(o)...)
 	}
 	err := decodeXMLTokens(dec, dst, o, p, visit)
-	// Drop failed and large documents. Detach input before returning to the pool.
+	// Drop failed and large documents. Release keeps no document data in the pool.
 	if err == nil && dec.InputOffset() <= 32<<10 {
-		if r == nil {
-			dec.ResetBytes(nil)
-		} else {
-			dec.Reset(nil)
-		}
+		dec.Release()
 		xmlDecoders.Put(dec)
 	}
 	return err
