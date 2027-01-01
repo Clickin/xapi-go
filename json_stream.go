@@ -96,6 +96,35 @@ func (s *jsonStream) readStringBytesUnchecked(put func([]byte) error) error {
 	return s.readStringBytesMode(put, false, 32<<10)
 }
 
+func (s *jsonStream) copyStringRun(dst []byte) int {
+	src := s.data
+	if s.r != nil {
+		// Leave the first byte over the limit (or EOF) to readByte.
+		n := s.r.Buffered()
+		if s.max > 0 {
+			n = int(min(int64(n), s.max-s.n))
+		}
+		src, _ = s.r.Peek(n)
+	}
+	n := 0
+	for _, c := range src[:min(len(src), len(dst))] {
+		if c == '"' || c == '\\' || c < 0x20 {
+			break
+		}
+		n++
+	}
+	if n > 0 {
+		copy(dst, src[:n])
+		if s.r == nil {
+			s.data = s.data[n:]
+		} else {
+			s.r.Discard(n)
+			s.n += int64(n)
+		}
+	}
+	return n
+}
+
 func (s *jsonStream) readStringBytesMode(put func([]byte) error, validateUTF8 bool, chunkSize int) error {
 	if err := s.expect('"'); err != nil {
 		return err
@@ -154,6 +183,14 @@ func (s *jsonStream) readStringBytesMode(put func([]byte) error, validateUTF8 bo
 		return nil
 	}
 	for {
+		if !validateUTF8 {
+			used += s.copyStringRun(chunk[used:])
+			if used == len(chunk) {
+				if err := flush(); err != nil {
+					return err
+				}
+			}
+		}
 		b, err := s.readByte()
 		if err != nil {
 			return err

@@ -6,6 +6,9 @@ import "testing"
 
 func checkCanonicalFastPaths(t *testing.T, value string) {
 	t.Helper()
+	if plainDecimal(value) && !javaDoublePattern.MatchString(value) {
+		t.Fatalf("plainDecimal accepted %q outside javaDoublePattern", value)
+	}
 	if canonicalPlainDecimal(value) {
 		if got, ok := convertJavaBigDecimal(value); !ok || got != value {
 			t.Fatalf("BigDecimal %q: fast path keeps it, conversion gives %q %v", value, got, ok)
@@ -23,6 +26,19 @@ func checkCanonicalFastPaths(t *testing.T, value string) {
 		want, wantOK := convertJavaBigDecimal(value)
 		if got != want || ok != wantOK {
 			t.Fatalf("BigDecimal %q: got %q %v, conversion %q %v", value, got, ok, want, wantOK)
+		}
+	}
+}
+
+func TestPlainDecimal(t *testing.T) {
+	for _, value := range []string{"0.", "-0.0", "001.20", "-123.456"} {
+		if !plainDecimal(value) || !javaDoublePattern.MatchString(value) {
+			t.Errorf("missed decimal %q", value)
+		}
+	}
+	for _, value := range []string{"", "-", ".", "-.5", "+1.0", "1", "1.2.3", "1.e2", "1.f", "１.0", "0.\xff"} {
+		if plainDecimal(value) {
+			t.Errorf("unexpected plain decimal %q", value)
 		}
 	}
 }

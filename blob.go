@@ -70,6 +70,11 @@ func isBase64Whitespace(c byte) bool {
 }
 
 func (b *blobAccumulator) Write(p []byte) error {
+	// Avoid a separate whitespace scan for small writes.
+	if len(p) >= 16 && !b.padded && !bytes.ContainsAny(p, " \t\r\n") {
+		b.pending = append(b.pending, p...)
+		p = nil
+	}
 	for _, c := range p {
 		if isBase64Whitespace(c) {
 			if !b.allowWhitespace {

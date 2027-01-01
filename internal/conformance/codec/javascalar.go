@@ -210,13 +210,28 @@ func convertJavaBigDecimal(value string) (string, bool) {
 	return out + strconv.Itoa(adjusted), true
 }
 
+// plainDecimal recognizes the -?[0-9]+\.[0-9]* subset of javaDoublePattern.
+func plainDecimal(value string) bool {
+	value = strings.TrimPrefix(value, "-")
+	point := false
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if c == '.' && i > 0 && !point {
+			point = true
+		} else if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return point
+}
+
 // javaFloating is StringTypeConverter.toDouble (bits 64) or toFloat (bits 32)
 // followed by Double.toString or Float.toString.
 func javaFloating(value string, bits int) string {
 	value = strings.TrimFunc(removeGroupingSeparator(value), func(r rune) bool { return r <= ' ' })
 	var x float64
 	switch {
-	case javaDoublePattern.MatchString(value):
+	case plainDecimal(value) || javaDoublePattern.MatchString(value):
 		text := strings.TrimRight(value, "fFdD")
 		if strings.HasSuffix(text, "Infinity") {
 			x = math.Inf(1)

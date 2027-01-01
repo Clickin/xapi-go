@@ -4,6 +4,48 @@ import (
 	"testing"
 )
 
+func TestBlobWriteSplits(t *testing.T) {
+	for _, tc := range []struct {
+		input         string
+		max           int64
+		allow         bool
+		want, problem string
+	}{
+		{"YWJjYWJjYWJjYQ==", 10, false, "abcabcabca", ""},
+		{"YWJjYWJjYWJjYWI=", 10, true, "", "blob exceeds limit"},
+		{"YWJj YWJj\tYWJjYQ=\r=\n", 10, true, "abcabcabca", ""},
+		{"YWJjYWJjYWJjYQ==\n", 10, false, "", "base64 whitespace is not allowed"},
+		{"YWJjYWJjYWJjYQ== A", 12, true, "", "base64 data after padding"},
+		{"YWJjYWJjYWJjYWJjY", 13, false, "", "illegal base64 data at input byte 0"},
+	} {
+		for i := 0; i <= len(tc.input); i++ {
+			b := blobAccumulator{max: tc.max, allowWhitespace: tc.allow}
+			err := b.Write([]byte(tc.input[:i]))
+			if err == nil {
+				err = b.Write([]byte(tc.input[i:]))
+			}
+			var got []byte
+			if err == nil {
+				got, err = b.Close()
+			}
+			var problem string
+			if err != nil {
+				problem = err.Error()
+			}
+			if string(got) != tc.want || problem != tc.problem {
+				t.Errorf("%q split at %d: got %q, %v", tc.input, i, got, err)
+			}
+		}
+	}
+	b := blobAccumulator{max: 16}
+	if err := b.Write([]byte("YQ==")); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Write([]byte("YWJjYWJjYWJjYWJj")); err == nil || err.Error() != "base64 data after padding" {
+		t.Fatalf("bulk write after padding: %v", err)
+	}
+}
+
 func TestBlobPaddingAndLimits(t *testing.T) {
 	for s, want := range map[string]string{"YQ==": "a", "YWI=": "ab"} {
 		got, err := decodeBlobString(s, int64(len(want)), false)

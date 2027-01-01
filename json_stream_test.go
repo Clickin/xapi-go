@@ -1,12 +1,49 @@
 package xapi
 
 import (
+	"bufio"
 	"bytes"
 	"fmt"
 	"reflect"
 	"strings"
 	"testing"
 )
+
+func TestJSONUncheckedString(t *testing.T) {
+	for _, input := range []string{
+		"\"0123456789abcdefghi\\n\\u0041\\\"end\",",
+		"\"abcd\x1f\"",
+		"\"unterminated",
+	} {
+		for limit := 0; limit <= len(input); limit++ {
+			read := func(buffered, validate bool) ([]string, int64, int, error) {
+				s := jsonStream{data: []byte(input), max: int64(limit)}
+				r := strings.NewReader(input)
+				if buffered {
+					s.data = nil
+					s.r = bufio.NewReaderSize(r, 16)
+				}
+				var chunks []string
+				err := s.readStringBytesMode(func(p []byte) error {
+					chunks = append(chunks, string(p))
+					return nil
+				}, validate, 5)
+				left := len(s.data)
+				if buffered {
+					left = r.Len() + s.r.Buffered()
+				}
+				return chunks, s.n, left, err
+			}
+			for _, buffered := range []bool{false, true} {
+				got, n, left, err := read(buffered, false)
+				want, count, rest, problem := read(buffered, true)
+				if !reflect.DeepEqual(got, want) || n != count || left != rest || !reflect.DeepEqual(err, problem) {
+					t.Fatalf("%q buffered=%v limit=%d: got %q %d %d %v, want %q %d %d %v", input, buffered, limit, got, n, left, err, want, count, rest, problem)
+				}
+			}
+		}
+	}
+}
 
 func TestJSONConsecutiveUpdates(t *testing.T) {
 	type response struct {
